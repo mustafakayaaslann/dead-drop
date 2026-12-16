@@ -1,19 +1,21 @@
 [package]
 name = "dead-drop"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Privacy-focused, identity-less, RAM-only E2EE dead-drop TUI chat routed strictly over Tor"
 license = "MIT"
 
 [dependencies]
 tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
-ratatui = "0.29"
-crossterm = "0.28"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
 tokio-socks = "0.5"
 chacha20poly1305 = "0.10.1"
+curve25519-dalek = { version = "5.1", features = ["zeroize"] }
 x25519-dalek = { version = "3.0.0", features = ["zeroize", "getrandom"] }
 hkdf = "0.12"
 sha2 = "0.10"
+hmac = "0.12"
 rand = "0.8"
 bs58 = "0.5"
 qrcode = { version = "0.14", default-features = false }

@@ -8,15 +8,15 @@ mod token;
 mod tor;
 mod ui;
 
-use crate::app::{AppConfig, AppMode, AppState};
-use crate::room::RoomEvent;
+use crate::app::{AppConfig, AppMode, AppState, TaggedRoomEvent};
 use crate::token::RoomToken;
 use crate::tor::ensure_loopback;
 use clap::Parser;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
+    LeaveAlternateScreen, SetTitle,
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
@@ -37,24 +37,29 @@ use zeroize::Zeroizing;
 )]
 struct Cli {
     /// Immediately join an ephemeral room from a `.key` file (e.g. USB stick).
-    #[arg(long, value_name = "PATH", conflicts_with = "join")]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["join", "ask_join"])]
     join_file: Option<PathBuf>,
+
+    /// Prompt for a Base58 Room Key (not echoed, not in shell history) and join that room.
+    #[arg(long, conflicts_with = "join")]
+    ask_join: bool,
 
     /// Immediately join an ephemeral room from a Base58 Room Key bundle.
     /// WARNING: command-line arguments are visible to other local users (ps, /proc) and land in
-    /// shell history. Prefer --join-file, or /join inside the app.
-    #[arg(long, value_name = "BASE58_TOKEN", conflicts_with = "join_file")]
+    /// shell history. Prefer --ask-join or --join-file.
+    #[arg(long, value_name = "BASE58_TOKEN")]
     join: Option<String>,
 
     /// Auto-lock hosted room once N total participants (including host) are inside.
     #[arg(long, value_name = "N")]
     max_peers: Option<usize>,
 
-    /// Prompt interactively for an optional verbal passphrase (HKDF-SHA256) without shell history.
+    /// Prompt interactively for an optional verbal passphrase without shell history.
     #[arg(long, conflicts_with = "passphrase")]
     ask_passphrase: bool,
 
-    /// Optional verbal passphrase mixed into HKDF-SHA256 (prefer --ask-passphrase to avoid shell history).
+    /// Optional verbal passphrase, checked with the CPace PAKE (prefer --ask-passphrase: this
+    /// is visible in ps and shell history).
     #[arg(long, value_name = "PASSPHRASE")]
     passphrase: Option<String>,
 
@@ -78,8 +83,13 @@ struct Cli {
     #[arg(long, default_value = "127.0.0.1:9050", value_name = "ADDR")]
     socks_addr: SocketAddr,
 
-    /// Optional Tor ControlPort password (if CookieAuthentication is not used).
-    /// WARNING: visible to other local users via ps and /proc; prefer cookie authentication.
+    /// Prompt for the Tor ControlPort password (not echoed, not in shell history).
+    #[arg(long, conflicts_with = "tor_password")]
+    ask_tor_password: bool,
+
+    /// Optional Tor ControlPort password (if cookie authentication is not available).
+    /// WARNING: visible to other local users via ps and /proc; prefer cookie authentication
+    /// or --ask-tor-password.
     #[arg(long, value_name = "PASSWORD")]
     tor_password: Option<String>,
 
@@ -110,16 +120,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let passphrase = if cli.ask_passphrase {
-        prompt_passphrase()?
+        prompt_secret("Enter optional verbal passphrase (blank for none): ")?
     } else {
-        cli.passphrase.filter(|p| !p.is_empty()).map(Zeroizing::new)
+        cli.passphrase
+            .take()
+            .filter(|p| !p.is_empty())
+            .map(Zeroizing::new)
     };
 
-    let tor_password = cli.tor_password.take().map(Zeroizing::new);
+    let tor_password = if cli.ask_tor_password {
+        prompt_secret("Tor ControlPort password: ")?
+    } else {
+        cli.tor_password.take().map(Zeroizing::new)
+    };
 
     // Pre-decode CLI join targets before entering raw terminal mode so errors print cleanly.
     let initial_join_token = if let Some(path) = &cli.join_file {
         Some(RoomToken::load_from_file(path)?)
+    } else if cli.ask_join {
+        let tok_str = prompt_secret("Room Key (Base58): ")?.ok_or("no Room Key entered")?;
+        Some(RoomToken::decode_base58(tok_str.trim())?)
     } else if let Some(tok_str) = cli.join.take() {
         // Move the Room Key out of the parsed arguments and wipe our copy once decoded, so it
         // does not survive in RAM for the whole session (e.g. through Decoy Mode).
@@ -136,7 +156,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<RoomEvent>();
+    let (evt_tx, mut evt_rx) = mpsc::unbounded_channel::<TaggedRoomEvent>();
     let mut app = AppState::new(
         AppConfig {
             control_addr: cli.control_addr,
@@ -176,7 +196,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut ui_tick = tokio::time::interval(Duration::from_millis(120));
     let mut sec_tick = tokio::time::interval(Duration::from_secs(1));
 
+    let mut background_panic = false;
     loop {
+        // A panic on another thread (e.g. a room task) must not leave the session running
+        // half-alive: wipe everything in an orderly way and exit.
+        if BACKGROUND_PANIC.load(Ordering::SeqCst) {
+            background_panic = true;
+            app.panic_wipe().await;
+            break;
+        }
         terminal.draw(|f| ui::render(f, &app))?;
         if app.should_quit {
             break;
@@ -193,6 +221,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             if is_decoy_exit {
                                 app.should_quit = true;
                                 break;
+                            }
+                            // Behave a little like htop: arrows move the selection.
+                            match key.code {
+                                KeyCode::Up | KeyCode::Char('k') => {
+                                    app.decoy_selected = app.decoy_selected.saturating_sub(1);
+                                }
+                                KeyCode::Down | KeyCode::Char('j') => {
+                                    app.decoy_selected = (app.decoy_selected + 1).min(6);
+                                }
+                                KeyCode::Home => app.decoy_selected = 0,
+                                KeyCode::End => app.decoy_selected = 6,
+                                _ => {}
                             }
                             continue;
                         }
@@ -211,7 +251,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = execute!(
                                 terminal.backend_mut(),
                                 Clear(ClearType::All),
-                                Clear(ClearType::Purge)
+                                Clear(ClearType::Purge),
+                                SetTitle("htop")
                             );
                             terminal.clear()?;
                             continue;
@@ -226,7 +267,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             maybe_room = evt_rx.recv() => {
                 if let Some(ev) = maybe_room {
-                    app.handle_room_event(ev);
+                    app.handle_tagged_room_event(ev);
                 }
             }
             _ = sec_tick.tick() => {
@@ -251,6 +292,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     drop(app);
 
     restore_terminal(&mut terminal, panic_wiped || decoy_exit)?;
+    if background_panic {
+        eprintln!("[dead-drop] internal error in a background task: session wiped for safety.");
+    }
     if panic_wiped {
         println!("[dead-drop] PANIC WIPE COMPLETE: RAM zeroized, onion service destroyed.");
     }
@@ -280,12 +324,17 @@ async fn handle_key_press(app: &mut AppState, code: KeyCode, modifiers: KeyModif
     }
 }
 
-fn prompt_passphrase() -> Result<Option<Zeroizing<String>>, Box<dyn std::error::Error>> {
-    print!("Enter optional verbal passphrase (HKDF-SHA256, blank for none): ");
+/// Longest secret a prompt accepts. The buffer is allocated once at this size, so typing
+/// never reallocates it and leaves stray copies of the secret in freed memory.
+const MAX_PROMPT_LEN: usize = 512;
+
+/// Reads a secret from the terminal without echoing it.
+fn prompt_secret(label: &str) -> Result<Option<Zeroizing<String>>, Box<dyn std::error::Error>> {
+    print!("{label}");
     io::stdout().flush()?;
 
     enable_raw_mode()?;
-    let mut buf = Zeroizing::new(String::new());
+    let mut buf = Zeroizing::new(String::with_capacity(MAX_PROMPT_LEN));
     let res = loop {
         match event::read() {
             Ok(Event::Key(k)) if k.kind == KeyEventKind::Press => match k.code {
@@ -294,9 +343,12 @@ fn prompt_passphrase() -> Result<Option<Zeroizing<String>>, Box<dyn std::error::
                     buf.pop();
                 }
                 KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    break Err("cancelled passphrase prompt".into());
+                    break Err("cancelled prompt".into());
                 }
-                KeyCode::Char(ch) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(ch)
+                    if !k.modifiers.contains(KeyModifiers::CONTROL)
+                        && buf.len() + ch.len_utf8() <= MAX_PROMPT_LEN =>
+                {
                     buf.push(ch);
                 }
                 _ => {}
@@ -339,12 +391,31 @@ fn restore_terminal(
     Ok(())
 }
 
+/// Set when a thread other than the UI thread panics; the UI loop then wipes and exits.
+static BACKGROUND_PANIC: AtomicBool = AtomicBool::new(false);
+
 fn install_panic_hook() {
+    let ui_thread = std::thread::current().id();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() != ui_thread {
+            // Leave the terminal alone (the UI is still drawing) and let the UI loop do an
+            // orderly wipe. Printing the panic now would scribble over the chat screen.
+            BACKGROUND_PANIC.store(true, Ordering::SeqCst);
+            return;
+        }
+        // The UI thread is unwinding: `AppState` is zeroized by its destructor. Purge the
+        // screen and scrollback so no chat text is left behind in the terminal.
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            Clear(ClearType::All),
+            Clear(ClearType::Purge),
+            LeaveAlternateScreen,
+            Clear(ClearType::All),
+            Clear(ClearType::Purge)
+        );
         default_hook(info);
     }));
 }

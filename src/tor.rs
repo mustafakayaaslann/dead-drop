@@ -4,8 +4,12 @@
 //! and SOCKS5 proxy addresses, and rejecting any non-`.onion` destination.
 
 use crate::token::decode_v3_service_id;
+use hmac::{Hmac, Mac};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use sha2::Sha256;
 use std::fmt;
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -19,6 +23,11 @@ use zeroize::{Zeroize, Zeroizing};
 /// Streams one Tor circuit may open to the room's onion service. Tor closes a circuit that
 /// exceeds it (`MaxStreamsCloseCircuit`), so a single client cannot flood the host.
 const MAX_STREAMS_PER_CIRCUIT: u32 = 8;
+
+/// Tor's control cookie is always exactly 32 bytes.
+const COOKIE_LEN: usize = 32;
+const SAFECOOKIE_SERVER_KEY: &[u8] = b"Tor safe cookie authentication server-to-controller hash";
+const SAFECOOKIE_CLIENT_KEY: &[u8] = b"Tor safe cookie authentication controller-to-server hash";
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_millis(250);
@@ -109,12 +118,8 @@ impl TorHiddenService {
         let proto_lines = read_control_reply(&mut reader).await?;
         let proto_info = parse_protocol_info(&proto_lines)?;
 
-        // 2. Authenticate (explicit password > NULL > COOKIE).
-        let auth_cmd = build_auth_command(&proto_info, password)?;
-        send_control_cmd(&mut reader, &auth_cmd).await?;
-        drop(auth_cmd);
-        let auth_reply = read_control_reply(&mut reader).await?;
-        ensure_250_ok(&auth_reply).map_err(TorError::AuthRejected)?;
+        // 2. Authenticate (SAFECOOKIE > explicit password > NULL).
+        authenticate(&mut reader, &proto_info, password).await?;
 
         // 3. Spin up ephemeral v3 onion service (private key discarded by Tor, never persisted).
         let add_cmd = format!(
@@ -194,7 +199,7 @@ pub async fn connect_via_socks5(
 #[derive(Default)]
 struct ProtocolInfo {
     allows_null: bool,
-    allows_cookie: bool,
+    allows_safecookie: bool,
     cookie_file: Option<String>,
 }
 
@@ -260,7 +265,10 @@ fn parse_protocol_info(lines: &[String]) -> Result<ProtocolInfo, TorError> {
                 for method in methods.split(',') {
                     match method {
                         "NULL" => info.allows_null = true,
-                        "COOKIE" | "SAFECOOKIE" => info.allows_cookie = true,
+                        // Plain COOKIE sends the cookie itself to whoever is listening, so a
+                        // fake ControlPort could steal it (or any file it names). Only the
+                        // challenge-response SAFECOOKIE method is used.
+                        "SAFECOOKIE" => info.allows_safecookie = true,
                         _ => {}
                     }
                 }
@@ -291,11 +299,36 @@ fn unescape_quoted(s: &str) -> String {
     out
 }
 
-fn build_auth_command(
+/// Authenticates to the ControlPort.
+///
+/// SAFECOOKIE is preferred: the ControlPort must first prove that it can read the cookie
+/// (by sending the right server hash), and only then do we send our own hash. A program
+/// impersonating Tor on the port therefore learns nothing about the cookie file, and a
+/// `COOKIEFILE` pointing at some other file is refused unless it is exactly 32 bytes.
+async fn authenticate(
+    reader: &mut BufReader<TcpStream>,
     info: &ProtocolInfo,
     password: Option<&str>,
-) -> Result<Zeroizing<String>, TorError> {
-    if let Some(pw) = password {
+) -> Result<(), TorError> {
+    let mut cookie_err = None;
+    if info.allows_safecookie {
+        match info
+            .cookie_file
+            .as_deref()
+            .map(|p| read_cookie(Path::new(p)))
+        {
+            Some(Ok(cookie)) => return safecookie_auth(reader, &cookie).await,
+            Some(Err(e)) => {
+                cookie_err = Some(format!(
+                    "cannot use Tor cookie '{}': {e}",
+                    info.cookie_file.as_deref().unwrap_or_default()
+                ))
+            }
+            None => {}
+        }
+    }
+
+    let cmd = if let Some(pw) = password {
         let mut escaped = Zeroizing::new(String::with_capacity(pw.len() + 20));
         escaped.push_str("AUTHENTICATE \"");
         for ch in pw.chars() {
@@ -305,57 +338,131 @@ fn build_auth_command(
             escaped.push(ch);
         }
         escaped.push_str("\"\r\n");
-        return Ok(escaped);
-    }
-
-    if info.allows_null {
-        return Ok(Zeroizing::new("AUTHENTICATE\r\n".to_string()));
-    }
-
-    if info.allows_cookie {
-        if let Some(cookie_path) = &info.cookie_file {
-            match read_cookie_hex(Path::new(cookie_path)) {
-                Ok(hex) => {
-                    let mut cmd = Zeroizing::new(String::with_capacity(16 + hex.len()));
-                    cmd.push_str("AUTHENTICATE ");
-                    cmd.push_str(&hex);
-                    cmd.push_str("\r\n");
-                    return Ok(cmd);
-                }
-                Err(e) => {
-                    return Err(TorError::AuthUnavailable(format!(
-                        "failed reading Tor cookie '{cookie_path}': {e}. Add your user to 'debian-tor' (or pass --tor-password)."
-                    )));
-                }
-            }
-        }
-    }
-
-    Err(TorError::AuthUnavailable(
-        "Tor ControlPort requires cookie permissions (add user to 'debian-tor') or --tor-password"
-            .into(),
-    ))
+        escaped
+    } else if info.allows_null {
+        Zeroizing::new("AUTHENTICATE\r\n".to_string())
+    } else {
+        let hint = cookie_err.map(|e| format!("{e}. ")).unwrap_or_default();
+        return Err(TorError::AuthUnavailable(format!(
+            "{hint}Tor ControlPort needs SAFECOOKIE (add your user to the Tor group, e.g. 'debian-tor') or --ask-tor-password"
+        )));
+    };
+    send_control_cmd(reader, &cmd).await?;
+    drop(cmd);
+    let reply = read_control_reply(reader).await?;
+    ensure_250_ok(&reply).map_err(TorError::AuthRejected)
 }
 
-fn read_cookie_hex(path: &Path) -> Result<Zeroizing<String>, std::io::Error> {
-    let mut file = OpenOptions::new().read(true).open(path)?;
-    let mut raw = Zeroizing::new(Vec::with_capacity(32));
-    file.read_to_end(&mut raw)?;
-
-    let mut hex = Zeroizing::new(String::with_capacity(raw.len() * 2));
-    for byte in raw.iter() {
-        hex.push(hex_nibble(byte >> 4));
-        hex.push(hex_nibble(byte & 0x0F));
-    }
-    Ok(hex)
+fn safecookie_hmac(
+    key: &[u8],
+    cookie: &[u8; COOKIE_LEN],
+    client: &[u8],
+    server: &[u8],
+) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(cookie);
+    mac.update(client);
+    mac.update(server);
+    mac
 }
 
-fn hex_nibble(n: u8) -> char {
-    match n {
-        0..=9 => (b'0' + n) as char,
-        10..=15 => (b'a' + (n - 10)) as char,
-        _ => '0',
+async fn safecookie_auth(
+    reader: &mut BufReader<TcpStream>,
+    cookie: &[u8; COOKIE_LEN],
+) -> Result<(), TorError> {
+    let mut client_nonce = [0u8; 32];
+    OsRng.fill_bytes(&mut client_nonce);
+    send_control_cmd(
+        reader,
+        &format!("AUTHCHALLENGE SAFECOOKIE {}\r\n", hex_encode(&client_nonce)),
+    )
+    .await?;
+    let reply = read_control_reply(reader).await?;
+    ensure_250_ok(&reply).map_err(TorError::AuthRejected)?;
+
+    let line = reply.last().map(String::as_str).unwrap_or_default();
+    let field = |name: &str| -> Option<Vec<u8>> {
+        line.split_whitespace()
+            .find_map(|t| t.strip_prefix(name))
+            .and_then(hex_decode)
+    };
+    let (Some(server_hash), Some(server_nonce)) = (field("SERVERHASH="), field("SERVERNONCE="))
+    else {
+        return Err(TorError::ProtocolError(
+            "malformed AUTHCHALLENGE reply".into(),
+        ));
+    };
+    if server_nonce.len() != 32 {
+        return Err(TorError::ProtocolError("bad SERVERNONCE length".into()));
     }
+
+    // The ControlPort proves it knows the cookie before we reveal anything derived from it.
+    safecookie_hmac(SAFECOOKIE_SERVER_KEY, cookie, &client_nonce, &server_nonce)
+        .verify_slice(&server_hash)
+        .map_err(|_| {
+            TorError::AuthRejected(
+                "ControlPort failed the SAFECOOKIE server check: it is not the Tor that owns this cookie"
+                    .into(),
+            )
+        })?;
+
+    let client_hash = Zeroizing::new(
+        safecookie_hmac(SAFECOOKIE_CLIENT_KEY, cookie, &client_nonce, &server_nonce)
+            .finalize()
+            .into_bytes()
+            .to_vec(),
+    );
+    let mut cmd = Zeroizing::new(String::with_capacity(80));
+    cmd.push_str("AUTHENTICATE ");
+    cmd.push_str(&hex_encode(&client_hash));
+    cmd.push_str("\r\n");
+    send_control_cmd(reader, &cmd).await?;
+    let reply = read_control_reply(reader).await?;
+    ensure_250_ok(&reply).map_err(TorError::AuthRejected)
+}
+
+/// Reads Tor's control cookie, refusing anything that is not a regular file of exactly 32
+/// bytes, and never reading more than 33 bytes (so `/dev/zero` or a FIFO cannot hang us).
+fn read_cookie(path: &Path) -> Result<Zeroizing<[u8; COOKIE_LEN]>, std::io::Error> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != COOKIE_LEN as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a 32-byte regular file",
+        ));
+    }
+    let mut raw = Zeroizing::new(Vec::with_capacity(COOKIE_LEN + 1));
+    file.take(COOKIE_LEN as u64 + 1).read_to_end(&mut raw)?;
+    if raw.len() != COOKIE_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cookie is not 32 bytes",
+        ));
+    }
+    let mut cookie = Zeroizing::new([0u8; COOKIE_LEN]);
+    cookie.copy_from_slice(&raw);
+    Ok(cookie)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 fn extract_service_id(lines: &[String]) -> Result<String, TorError> {
@@ -437,5 +544,130 @@ mod tests {
         svc.teardown().await;
 
         server.await.unwrap();
+    }
+
+    fn temp_cookie(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("dd-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Runs a fake ControlPort that offers SAFECOOKIE with `cookie_path` and answers the
+    /// challenge using `server_cookie`. Returns what the client sent after AUTHCHALLENGE.
+    async fn run_safecookie_mock(
+        cookie_path: &Path,
+        server_cookie: [u8; 32],
+    ) -> (Result<TorHiddenService, TorError>, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proto = format!(
+            "250-PROTOCOLINFO 1\r\n250-AUTH METHODS=COOKIE,SAFECOOKIE COOKIEFILE=\"{}\"\r\n250 OK\r\n",
+            cookie_path.display().to_string().replace('\\', "\\\\")
+        );
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(sock);
+            let mut seen = Vec::new();
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            reader.get_mut().write_all(proto.as_bytes()).await.unwrap();
+
+            line.clear();
+            if reader.read_line(&mut line).await.unwrap() == 0 {
+                return seen;
+            }
+            let client_nonce = hex_decode(line.trim().rsplit(' ').next().unwrap()).unwrap();
+            seen.push(line.clone());
+            let server_nonce = [0x5A; 32];
+            let hash = safecookie_hmac(
+                SAFECOOKIE_SERVER_KEY,
+                &server_cookie,
+                &client_nonce,
+                &server_nonce,
+            )
+            .finalize()
+            .into_bytes();
+            let reply = format!(
+                "250 AUTHCHALLENGE SERVERHASH={} SERVERNONCE={}\r\n",
+                hex_encode(&hash),
+                hex_encode(&server_nonce)
+            );
+            reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    return seen;
+                }
+                seen.push(line.clone());
+                if line.starts_with("AUTHENTICATE ") {
+                    let expected = safecookie_hmac(
+                        SAFECOOKIE_CLIENT_KEY,
+                        &server_cookie,
+                        &client_nonce,
+                        &server_nonce,
+                    )
+                    .finalize()
+                    .into_bytes();
+                    assert_eq!(
+                        line.trim(),
+                        format!("AUTHENTICATE {}", hex_encode(&expected))
+                    );
+                    reader.get_mut().write_all(b"250 OK\r\n").await.unwrap();
+                } else if line.starts_with("ADD_ONION") {
+                    let reply = format!("250-ServiceID={MOCK_ID}\r\n250 OK\r\n");
+                    reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let res = TorHiddenService::create(addr, 42000, 9735, None).await;
+        let res = res.map(|mut s| {
+            s.control_stream.take();
+            s
+        });
+        (res, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn safecookie_authenticates_with_genuine_tor() {
+        let cookie = [0x42; 32];
+        let path = temp_cookie("good", &cookie);
+        let (res, seen) = run_safecookie_mock(&path, cookie).await;
+        std::fs::remove_file(&path).unwrap();
+        assert!(res.is_ok(), "{:?}", res.err());
+        assert!(seen[0].starts_with("AUTHCHALLENGE SAFECOOKIE "));
+        assert!(seen.iter().any(|l| l.starts_with("AUTHENTICATE ")));
+    }
+
+    /// A program impersonating Tor cannot produce the server hash, so it never gets ours.
+    #[tokio::test]
+    async fn safecookie_refuses_fake_control_port() {
+        let path = temp_cookie("fake", &[0x42; 32]);
+        let (res, seen) = run_safecookie_mock(&path, [0x00; 32]).await;
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(res, Err(TorError::AuthRejected(_))));
+        assert!(!seen.iter().any(|l| l.starts_with("AUTHENTICATE")));
+    }
+
+    /// A COOKIEFILE that names some other file (wrong size) is never read or sent.
+    #[tokio::test]
+    async fn cookie_file_must_be_exactly_32_bytes() {
+        let path = temp_cookie("big", &[0x42; 400]);
+        let (res, seen) = run_safecookie_mock(&path, [0x42; 32]).await;
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(res, Err(TorError::AuthUnavailable(_))));
+        assert!(seen.is_empty());
+        assert!(read_cookie(Path::new("/dev/zero")).is_err() || cfg!(windows));
+    }
+
+    #[test]
+    fn plain_cookie_method_is_not_used() {
+        let info = parse_protocol_info(&[
+            "250-PROTOCOLINFO 1".into(),
+            "250-AUTH METHODS=COOKIE COOKIEFILE=\"/home/u/.ssh/id_ed25519\"".into(),
+            "250 OK".into(),
+        ])
+        .unwrap();
+        assert!(!info.allows_safecookie && !info.allows_null);
     }
 }

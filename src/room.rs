@@ -1,11 +1,11 @@
 //! Encrypted ephemeral room protocol, Host/Client async tasks, `anon-N` aliases,
-//! ephemeral X25519 PFS + 3-word SAS handshake, symmetric ratcheted fixed-size framing,
+//! ephemeral X25519 + CPace handshake with a committed 3-word SAS, symmetric ratcheted fixed-size framing,
 //! constant-rate dummy traffic, and configurable `--max-peers` / `/lock` / `/unlock`.
 
 use crate::crypto::{
-    compute_handshake_auth_tag, compute_passphrase_proof_tag, pad_chat_frame, pad_dummy_frame,
-    tags_equal, unpad_frame, BootstrapKey, CryptoError, EphemeralKeyPair, PfsSession, RoomCipher,
-    RoomSecret, SymmetricRatchet, UnpaddedFrame, KEY_LEN, NONCE_LEN, PADDED_WIRE_BODY_LEN, TAG_LEN,
+    compute_handshake_auth_tag, host_commitment, pad_chat_frame, pad_dummy_frame, tags_equal,
+    unpad_frame, BootstrapKey, CryptoError, EphemeralKeyPair, PfsSession, RoomCipher, RoomSecret,
+    SymmetricRatchet, UnpaddedFrame, KEY_LEN, NONCE_LEN, PADDED_WIRE_BODY_LEN, TAG_LEN,
 };
 use crate::token::{RoomToken, DEFAULT_ONION_PORT};
 use crate::tor::{connect_via_socks5, ensure_loopback, TorHiddenService};
@@ -13,6 +13,7 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use std::time::Instant;
@@ -34,6 +35,7 @@ const TAG_CHAT_MSG: u8 = 0x04;
 const TAG_ROOM_STATE: u8 = 0x05;
 const TAG_ROOM_CLOSING: u8 = 0x06;
 const TAG_PASS_PROOF: u8 = 0x07;
+const TAG_HOST_REVEAL: u8 = 0x08;
 
 /// Failed passphrase proofs tolerated before the host auto-locks the room.
 const MAX_FAILED_PASSPHRASE_ATTEMPTS: u32 = 5;
@@ -109,18 +111,32 @@ pub enum RoomEvent {
 pub enum RoomCommand {
     SendChat(Zeroizing<String>),
     SetLocked(bool),
-    Shutdown { panic_wipe: bool },
+    /// Message TTL in seconds (0 = off). Queued messages older than this are dropped
+    /// instead of being sent after they have already vanished from every screen.
+    SetMessageTtl(u64),
+    Shutdown {
+        panic_wipe: bool,
+    },
 }
 
 enum Packet {
+    /// Host -> client: fresh session id and a commitment to the host's public values.
     ServerChallenge {
         challenge: [u8; 32],
-        host_eph_pub: [u8; KEY_LEN],
+        host_commit: [u8; 32],
     },
+    /// Client -> host: the client's public values, chosen before it sees the host's.
     ClientAuth {
         tag: [u8; 32],
         client_eph_pub: [u8; KEY_LEN],
+        client_pake: [u8; KEY_LEN],
     },
+    /// Host -> client: the committed public values.
+    HostReveal {
+        host_eph_pub: [u8; KEY_LEN],
+        host_pake: [u8; KEY_LEN],
+    },
+    /// Client -> host: CPace key confirmation (proves the passphrase).
     PassProof {
         tag: [u8; 32],
     },
@@ -147,19 +163,29 @@ impl Packet {
         match self {
             Self::ServerChallenge {
                 challenge,
-                host_eph_pub,
+                host_commit,
             } => {
                 buf.push(TAG_SERVER_CHALLENGE);
                 buf.extend_from_slice(challenge);
-                buf.extend_from_slice(host_eph_pub);
+                buf.extend_from_slice(host_commit);
             }
             Self::ClientAuth {
                 tag,
                 client_eph_pub,
+                client_pake,
             } => {
                 buf.push(TAG_CLIENT_AUTH);
                 buf.extend_from_slice(tag);
                 buf.extend_from_slice(client_eph_pub);
+                buf.extend_from_slice(client_pake);
+            }
+            Self::HostReveal {
+                host_eph_pub,
+                host_pake,
+            } => {
+                buf.push(TAG_HOST_REVEAL);
+                buf.extend_from_slice(host_eph_pub);
+                buf.extend_from_slice(host_pake);
             }
             Self::PassProof { tag } => {
                 buf.push(TAG_PASS_PROOF);
@@ -219,29 +245,45 @@ impl Packet {
         }
         match raw[0] {
             TAG_SERVER_CHALLENGE => {
-                if raw.len() != 1 + 32 + KEY_LEN {
+                if raw.len() != 1 + 32 + 32 {
                     return Err("malformed challenge packet".into());
                 }
                 let mut challenge = [0u8; 32];
-                let mut host_eph_pub = [0u8; KEY_LEN];
+                let mut host_commit = [0u8; 32];
                 challenge.copy_from_slice(&raw[1..33]);
-                host_eph_pub.copy_from_slice(&raw[33..65]);
+                host_commit.copy_from_slice(&raw[33..65]);
                 Ok(Self::ServerChallenge {
                     challenge,
-                    host_eph_pub,
+                    host_commit,
                 })
             }
             TAG_CLIENT_AUTH => {
-                if raw.len() != 1 + 32 + KEY_LEN {
+                if raw.len() != 1 + 32 + KEY_LEN * 2 {
                     return Err("malformed auth packet".into());
                 }
                 let mut tag = [0u8; 32];
                 let mut client_eph_pub = [0u8; KEY_LEN];
+                let mut client_pake = [0u8; KEY_LEN];
                 tag.copy_from_slice(&raw[1..33]);
                 client_eph_pub.copy_from_slice(&raw[33..65]);
+                client_pake.copy_from_slice(&raw[65..97]);
                 Ok(Self::ClientAuth {
                     tag,
                     client_eph_pub,
+                    client_pake,
+                })
+            }
+            TAG_HOST_REVEAL => {
+                if raw.len() != 1 + KEY_LEN * 2 {
+                    return Err("malformed reveal packet".into());
+                }
+                let mut host_eph_pub = [0u8; KEY_LEN];
+                let mut host_pake = [0u8; KEY_LEN];
+                host_eph_pub.copy_from_slice(&raw[1..33]);
+                host_pake.copy_from_slice(&raw[33..65]);
+                Ok(Self::HostReveal {
+                    host_eph_pub,
+                    host_pake,
                 })
             }
             TAG_PASS_PROOF => {
@@ -491,7 +533,7 @@ async fn read_ratcheted_packet<R: AsyncRead + Unpin>(
 struct PeerHandle {
     alias: String,
     sas: String,
-    tx: mpsc::UnboundedSender<Arc<Packet>>,
+    tx: mpsc::Sender<Arc<Packet>>,
 }
 
 impl Drop for PeerHandle {
@@ -508,6 +550,8 @@ struct HostRoomState {
     next_alias_num: usize,
     next_peer_id: u64,
     peers: HashMap<u64, PeerHandle>,
+    /// Shared with every peer's writer so queued messages honour the current message TTL.
+    message_ttl: Arc<AtomicU64>,
 }
 
 impl HostRoomState {
@@ -520,6 +564,7 @@ impl HostRoomState {
             next_alias_num: 2, // Host is always anon-1
             next_peer_id: 1,
             peers: HashMap::new(),
+            message_ttl: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -551,7 +596,9 @@ impl HostRoomState {
             if exclude_peer_id == Some(id) {
                 continue;
             }
-            let _ = peer.tx.send(Arc::clone(&packet));
+            // Bounded queue: if a peer stops reading, its oldest backlog is not allowed to
+            // grow without limit; new packets for that peer are dropped instead.
+            let _ = peer.tx.try_send(Arc::clone(&packet));
         }
     }
 }
@@ -827,6 +874,9 @@ pub(crate) async fn run_host_loop(
                         let guard = state.lock().await;
                         guard.broadcast(pkt, None);
                     }
+                    Some(RoomCommand::SetMessageTtl(secs)) => {
+                        state.lock().await.message_ttl.store(secs, Ordering::Relaxed);
+                    }
                     Some(RoomCommand::SetLocked(target_lock)) => {
                         let mut guard = state.lock().await;
                         if !target_lock && guard.is_at_capacity() {
@@ -913,8 +963,6 @@ pub(crate) async fn run_host_loop(
 
 /// How a host-side handshake failed.
 enum HostHandshakeError {
-    /// The client proved it holds the room secret but sent a wrong passphrase proof.
-    WrongPassphrase,
     Other(String),
 }
 
@@ -928,16 +976,23 @@ async fn handle_incoming_peer(
     notices: SharedNoticeLimiter,
     handshake_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
-    // 1. Bootstrap challenge-response + ephemeral X25519 key exchange.
+    // 1. Bootstrap handshake: X25519 for forward secrecy, CPace for the passphrase.
     //
-    // The host speaks first, under a key derived from the room secret only. The client then
-    // proves the room secret (ClientAuth) and, separately, the passphrase (PassProof). Nothing
-    // the host sends depends on the passphrase before the passphrase proof has been verified,
-    // so holding the Room Key gives no way to test passphrase guesses offline.
+    //    host -> client  ServerChallenge { challenge, commit(host values) }
+    //    client -> host  ClientAuth      { client X25519 + CPace values }
+    //    host -> client  HostReveal      { host X25519 + CPace values }
+    //    client -> host  PassProof       { key confirmation }
+    //
+    // Every bootstrap frame is sealed under a room-secret key, so outsiders are dropped at
+    // ClientAuth. The passphrase only enters through CPace, which gives an attacker one
+    // online guess per connection and nothing to test offline. The host commits to its
+    // values before seeing the client's, so nobody in the middle can grind the SAS.
     let mut challenge = [0u8; 32];
     OsRng.fill_bytes(&mut challenge);
-    let host_eph = EphemeralKeyPair::generate();
+    let host_eph = EphemeralKeyPair::generate(&cipher, &challenge);
     let host_eph_pub = host_eph.public_bytes();
+    let host_pake = host_eph.pake_public();
+    let host_commit = host_commitment(&challenge, &host_eph_pub, &host_pake);
 
     let handshake_res = timeout(HANDSHAKE_TIMEOUT, async {
         write_bootstrap_frame(
@@ -946,13 +1001,13 @@ async fn handle_incoming_peer(
             BootstrapKey::HostToClient,
             &Packet::ServerChallenge {
                 challenge,
-                host_eph_pub,
+                host_commit,
             },
         )
         .await
         .map_err(HostHandshakeError::Other)?;
 
-        let client_eph_pub =
+        let (client_eph_pub, client_pake) =
             match read_bootstrap_frame(&mut stream, &cipher, BootstrapKey::ClientRoom)
                 .await
                 .map_err(|e| HostHandshakeError::Other(e.into_message()))?
@@ -960,13 +1015,18 @@ async fn handle_incoming_peer(
                 Packet::ClientAuth {
                     tag,
                     client_eph_pub,
+                    client_pake,
                 } => {
-                    let expected =
-                        compute_handshake_auth_tag(&challenge, &host_eph_pub, &client_eph_pub);
+                    let expected = compute_handshake_auth_tag(
+                        &challenge,
+                        &host_commit,
+                        &client_eph_pub,
+                        &client_pake,
+                    );
                     if !tags_equal(&tag, &expected) {
                         return Err(HostHandshakeError::Other("challenge tag mismatch".into()));
                     }
-                    client_eph_pub
+                    (client_eph_pub, client_pake)
                 }
                 _ => {
                     return Err(HostHandshakeError::Other(
@@ -975,19 +1035,21 @@ async fn handle_incoming_peer(
                 }
             };
 
-        // The client has proven the room secret; from here a failure is a wrong passphrase.
-        match read_bootstrap_frame(&mut stream, &cipher, BootstrapKey::ClientPassphrase).await {
-            Ok(Packet::PassProof { tag }) => {
-                let expected =
-                    compute_passphrase_proof_tag(&challenge, &host_eph_pub, &client_eph_pub);
-                if !tags_equal(&tag, &expected) {
-                    return Err(HostHandshakeError::WrongPassphrase);
-                }
-                Ok(client_eph_pub)
-            }
-            Err(BootstrapReadError::Crypto(CryptoError::DecryptionFailed)) => {
-                Err(HostHandshakeError::WrongPassphrase)
-            }
+        write_bootstrap_frame(
+            &mut stream,
+            &cipher,
+            BootstrapKey::HostToClient,
+            &Packet::HostReveal {
+                host_eph_pub,
+                host_pake,
+            },
+        )
+        .await
+        .map_err(HostHandshakeError::Other)?;
+
+        // The client has proven the room secret; from here a bad proof is a wrong passphrase.
+        match read_bootstrap_frame(&mut stream, &cipher, BootstrapKey::ClientRoom).await {
+            Ok(Packet::PassProof { tag }) => Ok((client_eph_pub, client_pake, tag)),
             Err(e) => Err(HostHandshakeError::Other(e.into_message())),
             Ok(_) => Err(HostHandshakeError::Other(
                 "unexpected handshake packet".into(),
@@ -999,14 +1061,8 @@ async fn handle_incoming_peer(
     challenge.zeroize();
     drop(handshake_permit);
 
-    let client_eph_pub = match handshake_res {
-        Ok(Ok(pub_key)) => pub_key,
-        Ok(Err(HostHandshakeError::WrongPassphrase)) => {
-            drop(host_eph);
-            drop(stream);
-            record_failed_passphrase(&state, &event_tx).await;
-            return;
-        }
+    let (client_eph_pub, client_pake, client_confirm) = match handshake_res {
+        Ok(Ok(values)) => values,
         Ok(Err(HostHandshakeError::Other(e))) => {
             drop(host_eph);
             drop(stream);
@@ -1037,20 +1093,30 @@ async fn handle_incoming_peer(
         mut send,
         mut recv,
         sas,
-    } = match host_eph.complete_pfs(&cipher, &client_eph_pub, true) {
+        client_confirm: expected_confirm,
+    } = match host_eph.complete_pfs(&cipher, &client_eph_pub, &client_pake, true) {
         Ok(sess) => sess,
         Err(e) => {
             drop(stream);
-            let _ = event_tx.send(RoomEvent::Notice {
-                is_error: true,
-                text: format!("[SECURITY] Rejected X25519 PFS handshake: {e}"),
-            });
+            send_limited_notice(
+                &notices,
+                &event_tx,
+                NoticeKind::HandshakeRejected,
+                true,
+                format!("[SECURITY] Rejected key exchange: {e}"),
+            );
             return;
         }
     };
+    if !tags_equal(&client_confirm, &expected_confirm) {
+        drop(stream);
+        record_failed_passphrase(&state, &event_tx).await;
+        return;
+    }
 
     // 2. Atomically re-check lock / --max-peers capacity and register the new peer.
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Arc<Packet>>();
+    let (out_tx, mut out_rx) = mpsc::channel::<Arc<Packet>>(MAX_OUTBOX_LEN);
+    let message_ttl = Arc::clone(&state.lock().await.message_ttl);
     let (peer_id, alias, peer_count, locked, auto_locked_now, sas_list) = {
         let mut guard = state.lock().await;
         if guard.should_reject_new_connection() {
@@ -1143,7 +1209,7 @@ async fn handle_incoming_peer(
     let (mut reader, mut writer) = stream.into_split();
     let write_task = tokio::spawn(async move {
         let mut chaff_timer = new_chaff_timer(chaff_interval_ms).await;
-        let mut outbox = Outbox::default();
+        let mut outbox = Outbox::with_ttl(message_ttl);
 
         loop {
             tokio::select! {
@@ -1333,23 +1399,27 @@ pub(crate) async fn run_client_stream(
     event_tx: mpsc::UnboundedSender<RoomEvent>,
 ) {
     let masked = token.masked_onion();
-    let client_eph = EphemeralKeyPair::generate();
-    let client_eph_pub = client_eph.public_bytes();
 
     let handshake_out = timeout(HANDSHAKE_TIMEOUT, async {
-        let (challenge, host_eph_pub) =
+        let (challenge, host_commit) =
             match read_bootstrap_frame(&mut stream, &cipher, BootstrapKey::HostToClient)
                 .await
                 .map_err(BootstrapReadError::into_message)?
             {
                 Packet::ServerChallenge {
                     challenge,
-                    host_eph_pub,
-                } => (challenge, host_eph_pub),
+                    host_commit,
+                } => (challenge, host_commit),
                 _ => return Err("expected ServerChallenge".to_string()),
             };
 
-        let tag = compute_handshake_auth_tag(&challenge, &host_eph_pub, &client_eph_pub);
+        // Our values are fixed before we learn the host's, and the host's are fixed by its
+        // commitment: neither side can steer the SAS.
+        let client_eph = EphemeralKeyPair::generate(&cipher, &challenge);
+        let client_eph_pub = client_eph.public_bytes();
+        let client_pake = client_eph.pake_public();
+        let tag =
+            compute_handshake_auth_tag(&challenge, &host_commit, &client_eph_pub, &client_pake);
         write_bootstrap_frame(
             &mut stream,
             &cipher,
@@ -1357,50 +1427,62 @@ pub(crate) async fn run_client_stream(
             &Packet::ClientAuth {
                 tag,
                 client_eph_pub,
+                client_pake,
             },
         )
         .await?;
 
-        let pass_tag = compute_passphrase_proof_tag(&challenge, &host_eph_pub, &client_eph_pub);
+        let (host_eph_pub, host_pake) =
+            match read_bootstrap_frame(&mut stream, &cipher, BootstrapKey::HostToClient)
+                .await
+                .map_err(BootstrapReadError::into_message)?
+            {
+                Packet::HostReveal {
+                    host_eph_pub,
+                    host_pake,
+                } => (host_eph_pub, host_pake),
+                _ => return Err("expected HostReveal".to_string()),
+            };
+        if !tags_equal(
+            &host_commitment(&challenge, &host_eph_pub, &host_pake),
+            &host_commit,
+        ) {
+            return Err(CryptoError::CommitmentMismatch.to_string());
+        }
+
+        let session = client_eph
+            .complete_pfs(&cipher, &host_eph_pub, &host_pake, false)
+            .map_err(|e| format!("key exchange failed: {e}"))?;
         write_bootstrap_frame(
             &mut stream,
             &cipher,
-            BootstrapKey::ClientPassphrase,
-            &Packet::PassProof { tag: pass_tag },
+            BootstrapKey::ClientRoom,
+            &Packet::PassProof {
+                tag: session.client_confirm,
+            },
         )
         .await?;
 
-        Ok(host_eph_pub)
+        Ok(session)
     })
     .await;
 
-    let host_eph_pub = match handshake_out {
-        Ok(Ok(pub_key)) => pub_key,
+    let PfsSession {
+        mut send,
+        mut recv,
+        sas,
+        ..
+    } = match handshake_out {
+        Ok(Ok(session)) => session,
         Ok(Err(e)) => {
-            drop(client_eph);
             let _ = event_tx.send(RoomEvent::Closed {
                 reason: format!("room handshake failed: {e}"),
             });
             return;
         }
         Err(_) => {
-            drop(client_eph);
             let _ = event_tx.send(RoomEvent::Closed {
                 reason: "room handshake timed out (room may be locked or offline)".into(),
-            });
-            return;
-        }
-    };
-
-    let PfsSession {
-        mut send,
-        mut recv,
-        sas,
-    } = match client_eph.complete_pfs(&cipher, &host_eph_pub, false) {
-        Ok(sess) => sess,
-        Err(e) => {
-            let _ = event_tx.send(RoomEvent::Closed {
-                reason: format!("X25519 PFS derivation failed: {e}"),
             });
             return;
         }
@@ -1517,6 +1599,9 @@ pub(crate) async fn run_client_stream(
                             text: "Only the room host can /lock or /unlock the room.".into(),
                         });
                     }
+                    Some(RoomCommand::SetMessageTtl(secs)) => {
+                        outbox.ttl.store(secs, Ordering::Relaxed);
+                    }
                     Some(RoomCommand::Shutdown { panic_wipe }) => {
                         if panic_wipe {
                             outbox.clear();
@@ -1559,19 +1644,40 @@ const MAX_OUTBOX_LEN: usize = 256;
 /// does not reveal when anyone is typing.
 #[derive(Default)]
 struct Outbox {
-    queue: VecDeque<Arc<Packet>>,
+    queue: VecDeque<(Instant, Arc<Packet>)>,
+    /// Message TTL in seconds (0 = off); expired packets are dropped, never sent.
+    ttl: Arc<AtomicU64>,
 }
 
 impl Outbox {
+    fn with_ttl(ttl: Arc<AtomicU64>) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            ttl,
+        }
+    }
+
     fn push(&mut self, pkt: Arc<Packet>) {
         if self.queue.len() >= MAX_OUTBOX_LEN {
             self.queue.pop_front();
         }
-        self.queue.push_back(pkt);
+        self.queue.push_back((Instant::now(), pkt));
     }
 
     fn clear(&mut self) {
         self.queue.clear();
+    }
+
+    /// Next packet that has not outlived the message TTL. Older ones are dropped (and their
+    /// plaintext zeroized once no other queue holds them).
+    fn pop_live(&mut self) -> Option<Arc<Packet>> {
+        let ttl = self.ttl.load(Ordering::Relaxed);
+        while let Some((queued_at, pkt)) = self.queue.pop_front() {
+            if ttl == 0 || queued_at.elapsed() < Duration::from_secs(ttl) {
+                return Some(pkt);
+            }
+        }
+        None
     }
 
     async fn send_tick_frame<W: AsyncWrite + Unpin>(
@@ -1579,7 +1685,7 @@ impl Outbox {
         writer: &mut W,
         send: &mut SymmetricRatchet,
     ) -> Result<(), String> {
-        match self.queue.pop_front() {
+        match self.pop_live() {
             Some(pkt) => write_ratcheted_packet(writer, send, &pkt).await,
             None => write_ratcheted_dummy(writer, send).await,
         }
@@ -1590,7 +1696,7 @@ impl Outbox {
         writer: &mut W,
         send: &mut SymmetricRatchet,
     ) -> Result<(), String> {
-        while let Some(pkt) = self.queue.pop_front() {
+        while let Some(pkt) = self.pop_live() {
             write_ratcheted_packet(writer, send, &pkt).await?;
         }
         Ok(())
@@ -2277,5 +2383,116 @@ mod tests {
         drop(idle);
         let _ = host_cmd_tx.send(RoomCommand::Shutdown { panic_wipe: true });
         host_handle.await.unwrap();
+    }
+
+    /// A host that reveals values different from the ones it committed to is refused: this
+    /// is what stops a man in the middle from searching for matching SAS words.
+    #[tokio::test]
+    async fn client_rejects_host_that_breaks_its_commitment() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret = RoomSecret::generate();
+        let token = RoomToken::new(TEST_ONION, DEFAULT_ONION_PORT, secret.clone()).unwrap();
+        let cipher = Arc::new(RoomCipher::derive(&secret, TEST_ONION, None).unwrap());
+
+        let host_cipher = Arc::clone(&cipher);
+        let fake_host = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let challenge = [7u8; 32];
+            let committed = EphemeralKeyPair::generate(&host_cipher, &challenge);
+            let swapped = EphemeralKeyPair::generate(&host_cipher, &challenge);
+            let host_commit = host_commitment(
+                &challenge,
+                &committed.public_bytes(),
+                &committed.pake_public(),
+            );
+            write_bootstrap_frame(
+                &mut s,
+                &host_cipher,
+                BootstrapKey::HostToClient,
+                &Packet::ServerChallenge {
+                    challenge,
+                    host_commit,
+                },
+            )
+            .await
+            .unwrap();
+            let _ = read_bootstrap_frame(&mut s, &host_cipher, BootstrapKey::ClientRoom).await;
+            write_bootstrap_frame(
+                &mut s,
+                &host_cipher,
+                BootstrapKey::HostToClient,
+                &Packet::HostReveal {
+                    host_eph_pub: swapped.public_bytes(),
+                    host_pake: swapped.pake_public(),
+                },
+            )
+            .await
+            .unwrap();
+            // The client must hang up instead of sending its key confirmation.
+            let mut buf = [0u8; 4];
+            matches!(s.read(&mut buf).await, Ok(0) | Err(_))
+        });
+
+        let (_tx, mut rx, handle) = spawn_client_via(addr, &token, &cipher, 0).await;
+        match rx.recv().await.unwrap() {
+            RoomEvent::Closed { reason } => assert!(reason.contains("commitment"), "{reason}"),
+            other => panic!("expected Closed, got {other:?}"),
+        }
+        handle.await.unwrap();
+        assert!(
+            fake_host.await.unwrap(),
+            "client sent data after a broken commitment"
+        );
+    }
+
+    #[test]
+    fn outbox_drops_messages_older_than_ttl() {
+        let ttl = Arc::new(AtomicU64::new(30));
+        let mut outbox = Outbox::with_ttl(Arc::clone(&ttl));
+        let msg = |t: &str| {
+            Arc::new(Packet::ChatMessage {
+                sender: "anon-1".into(),
+                text: Zeroizing::new(t.into()),
+            })
+        };
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or_else(Instant::now);
+        outbox.queue.push_back((old, msg("stale")));
+        outbox.push(msg("fresh"));
+        match outbox.pop_live().as_deref() {
+            Some(Packet::ChatMessage { text, .. }) => assert_eq!(text.as_str(), "fresh"),
+            _ => panic!("expected the fresh message"),
+        }
+        assert!(outbox.pop_live().is_none());
+
+        // TTL off: nothing is dropped for age.
+        ttl.store(0, Ordering::Relaxed);
+        outbox.queue.push_back((old, msg("kept")));
+        assert!(outbox.pop_live().is_some());
+    }
+
+    /// With chaff off a peer that stops reading must not make the host queue grow forever.
+    #[test]
+    fn broadcast_queue_is_bounded() {
+        let mut state = HostRoomState::new(None);
+        let (tx, mut rx) = mpsc::channel(MAX_OUTBOX_LEN);
+        state.peers.insert(
+            1,
+            PeerHandle {
+                alias: "anon-2".into(),
+                sas: "A-B-C".into(),
+                tx,
+            },
+        );
+        for _ in 0..(MAX_OUTBOX_LEN * 3) {
+            state.broadcast(Arc::new(Packet::RoomClosing), None);
+        }
+        let mut n = 0;
+        while rx.try_recv().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, MAX_OUTBOX_LEN);
     }
 }

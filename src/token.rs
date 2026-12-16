@@ -36,6 +36,8 @@ pub enum TokenError {
     ChecksumMismatch,
     QrRenderFailed(String),
     FileTooLarge,
+    FileExists,
+    NotRegularFile,
     ClipboardUnavailable(String),
     Io(std::io::Error),
 }
@@ -56,6 +58,11 @@ impl fmt::Display for TokenError {
             Self::ChecksumMismatch => write!(f, "Room Key checksum failed (corrupted token)"),
             Self::QrRenderFailed(e) => write!(f, "QR generation failed: {e}"),
             Self::FileTooLarge => write!(f, "key file exceeds maximum expected size"),
+            Self::FileExists => write!(
+                f,
+                "file already exists (refusing to overwrite; pick a new file name)"
+            ),
+            Self::NotRegularFile => write!(f, "not a regular file"),
             Self::ClipboardUnavailable(msg) => write!(f, "clipboard unavailable: {msg}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
         }
@@ -252,16 +259,25 @@ impl RoomToken {
 
     /// Explicitly exports the Room Key to a `.key` file (e.g. USB stick).
     /// This is the ONLY operation that touches the filesystem.
+    ///
+    /// The file must not exist yet (`O_EXCL`): that refuses symlinks and files someone else
+    /// created in a shared directory, and guarantees the 0600 mode is applied on Unix.
     pub fn export_to_file(&self, path: &Path) -> Result<(), TokenError> {
         let b58 = self.encode_base58()?;
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file = opts.open(path)?;
+        let mut file = opts.open(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                TokenError::FileExists
+            } else {
+                TokenError::Io(e)
+            }
+        })?;
         file.write_all(b58.as_bytes())?;
         file.write_all(b"\n")?;
         file.flush()?;
@@ -269,15 +285,23 @@ impl RoomToken {
     }
 
     /// Loads a Room Key from a `.key` file into a zeroizing buffer.
+    ///
+    /// Only regular files are accepted (checked before opening, so a FIFO cannot block us),
+    /// and at most `MAX_KEY_FILE_BYTES + 1` bytes are ever read (so `/dev/zero` cannot
+    /// exhaust memory even if the file changes between the check and the read).
     pub fn load_from_file(path: &Path) -> Result<Self, TokenError> {
-        let meta = fs::metadata(path)?;
-        if meta.len() > MAX_KEY_FILE_BYTES {
+        if !fs::metadata(path)?.is_file() {
+            return Err(TokenError::NotRegularFile);
+        }
+        let file = OpenOptions::new().read(true).open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(TokenError::NotRegularFile);
+        }
+        let mut buf = Zeroizing::new(Vec::with_capacity(MAX_KEY_FILE_BYTES as usize + 1));
+        file.take(MAX_KEY_FILE_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_KEY_FILE_BYTES {
             return Err(TokenError::FileTooLarge);
         }
-
-        let mut file = OpenOptions::new().read(true).open(path)?;
-        let mut buf = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
-        file.read_to_end(&mut buf)?;
 
         let text = std::str::from_utf8(&buf).map_err(|_| TokenError::InvalidBase58)?;
         Self::decode_base58(text)
@@ -454,5 +478,38 @@ mod tests {
         assert_eq!(loaded.onion_host, format!("{SAMPLE_ID}.onion"));
         assert_eq!(loaded.virtual_port, 9740);
         assert_eq!(loaded.room_secret, secret);
+    }
+
+    #[test]
+    fn export_refuses_to_overwrite_and_load_rejects_bad_files() {
+        let dir = std::env::temp_dir();
+        let existing = dir.join(format!("dead-drop-test-exists-{}.key", std::process::id()));
+        fs::write(&existing, b"someone else's file").unwrap();
+        let token = RoomToken::new(SAMPLE_ID, 9740, RoomSecret::generate()).unwrap();
+        assert!(matches!(
+            token.export_to_file(&existing),
+            Err(TokenError::FileExists)
+        ));
+        assert_eq!(fs::read(&existing).unwrap(), b"someone else's file");
+        let _ = fs::remove_file(&existing);
+
+        // Directories and oversized files are refused.
+        assert!(matches!(
+            RoomToken::load_from_file(&dir),
+            Err(TokenError::NotRegularFile)
+        ));
+        let big = dir.join(format!("dead-drop-test-big-{}.key", std::process::id()));
+        fs::write(&big, vec![b'1'; 10_000]).unwrap();
+        assert!(matches!(
+            RoomToken::load_from_file(&big),
+            Err(TokenError::FileTooLarge)
+        ));
+        let _ = fs::remove_file(&big);
+
+        #[cfg(unix)]
+        assert!(matches!(
+            RoomToken::load_from_file(Path::new("/dev/zero")),
+            Err(TokenError::NotRegularFile)
+        ));
     }
 }

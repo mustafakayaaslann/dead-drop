@@ -1,19 +1,24 @@
 //! Room-level end-to-end cryptography layered inside Tor onion encryption.
 //!
-//! - Bootstrap handshake authentication uses a 256-bit ephemeral `RoomSecret`
-//!   mixed with canonical `.onion` host and optional verbal passphrase via HKDF-SHA256.
-//! - Each peer connection establishes forward secrecy (PFS) via ephemeral `X25519`
-//!   key exchange (`x25519-dalek` with `ZeroizeOnDrop`) and derives directional
-//!   symmetric KDF chain ratchets (`SymmetricRatchet`) plus a deterministic 3-word SAS.
+//! - Bootstrap handshake frames are sealed with keys derived from the 256-bit `RoomSecret`
+//!   and the canonical `.onion` host via HKDF-SHA256, one key per direction.
+//! - The optional verbal passphrase is checked with CPace (a balanced PAKE over
+//!   ristretto255), so neither a Room Key holder nor a fake host can test guesses offline.
+//! - Each connection runs ephemeral `X25519` alongside CPace; the host commits to both of
+//!   its public values before seeing the client's, so the 3-word SAS cannot be ground.
+//! - Directional symmetric KDF chain ratchets (`SymmetricRatchet`) protect every frame.
 //! - Post-handshake frames are padded to a fixed uniform 1024-byte plaintext size
 //!   (`1040` bytes ciphertext+tag) before AEAD sealing.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
+use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::IsIdentity;
 use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Mutex;
@@ -330,6 +335,8 @@ pub enum CryptoError {
     NonContributoryKeyExchange,
     PayloadTooLarge,
     InvalidFrameFormat,
+    PakeFailed,
+    CommitmentMismatch,
 }
 
 impl fmt::Display for CryptoError {
@@ -352,6 +359,10 @@ impl fmt::Display for CryptoError {
                 write!(f, "plaintext payload exceeds fixed padded frame capacity")
             }
             Self::InvalidFrameFormat => write!(f, "malformed padded frame header or length"),
+            Self::PakeFailed => write!(f, "CPace key exchange failed (invalid peer value)"),
+            Self::CommitmentMismatch => {
+                write!(f, "host key did not match its commitment (possible MITM)")
+            }
         }
     }
 }
@@ -403,33 +414,28 @@ impl Drop for ReplayWindow {
     }
 }
 
-/// Which bootstrap key seals a handshake frame. Each direction and purpose has its own key, so
-/// a frame can never be reflected back to its sender or reinterpreted as another frame type.
+/// Which bootstrap key seals a handshake frame. Each direction has its own key, so a frame
+/// can never be reflected back to its sender. Both depend on the room secret only: the
+/// passphrase is never used as a symmetric key, only as the CPace password.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BootstrapKey {
-    /// Host -> client frames. Derived from the room secret only.
+    /// Host -> client frames.
     HostToClient,
-    /// Client -> host proof of room membership. Derived from the room secret only.
+    /// Client -> host frames.
     ClientRoom,
-    /// Client -> host proof of the passphrase. Derived from the room secret and passphrase.
-    ///
-    /// Only the client ever seals under this key, and the host answers a wrong guess by closing
-    /// the connection, so nothing an attacker receives can be used to test passphrase guesses
-    /// offline: each guess costs one connection.
-    ClientPassphrase,
 }
 
 /// Room-level AEAD keys derived via HKDF-SHA256, used to authenticate the bootstrap
-/// handshake and retain room context for per-connection X25519 PFS key derivation.
+/// handshake, plus the CPace password and room context for per-connection key derivation.
 pub struct RoomCipher {
     host_to_client: ChaCha20Poly1305,
     client_room: ChaCha20Poly1305,
-    client_passphrase: ChaCha20Poly1305,
     has_passphrase: bool,
     replay_window: Mutex<ReplayWindow>,
     room_secret: RoomSecret,
     canonical_onion: String,
-    passphrase: Option<Zeroizing<String>>,
+    /// CPace password: HKDF over the room secret and the passphrase block.
+    pake_password: Zeroizing<[u8; KEY_LEN]>,
 }
 
 /// Appends the optional passphrase to `ikm` with an unambiguous length-prefixed encoding.
@@ -443,6 +449,12 @@ fn push_passphrase_block(ikm: &mut Vec<u8>, passphrase: Option<&str>) {
         }
         None => ikm.push(0x00),
     }
+}
+
+/// Feeds `data` into `hasher` with a 4-byte length prefix, so concatenations are unambiguous.
+fn lv_update<D: Digest>(hasher: &mut D, data: &[u8]) {
+    hasher.update((data.len() as u32).to_be_bytes());
+    hasher.update(data);
 }
 
 fn expand_aead(hk: &Hkdf<Sha256>, info: &[u8]) -> Result<ChaCha20Poly1305, CryptoError> {
@@ -471,8 +483,8 @@ impl RoomCipher {
         let has_passphrase = normalized_pass.is_some();
 
         let room_hk = Hkdf::<Sha256>::new(Some(salt.as_slice()), secret.as_bytes());
-        let host_to_client = expand_aead(&room_hk, b"dead-drop/bootstrap/host-to-client/v2")?;
-        let client_room = expand_aead(&room_hk, b"dead-drop/bootstrap/client-room-proof/v2")?;
+        let host_to_client = expand_aead(&room_hk, b"dead-drop/bootstrap/host-to-client/v3")?;
+        let client_room = expand_aead(&room_hk, b"dead-drop/bootstrap/client-to-host/v3")?;
 
         let mut pass_ikm = Zeroizing::new(Vec::with_capacity(
             KEY_LEN + 5 + normalized_pass.map_or(0, str::len),
@@ -480,22 +492,23 @@ impl RoomCipher {
         pass_ikm.extend_from_slice(secret.as_bytes());
         push_passphrase_block(&mut pass_ikm, normalized_pass);
         let pass_hk = Hkdf::<Sha256>::new(Some(salt.as_slice()), &pass_ikm);
-        let client_passphrase =
-            expand_aead(&pass_hk, b"dead-drop/bootstrap/client-passphrase-proof/v2")?;
+        let mut pake_password = Zeroizing::new([0u8; KEY_LEN]);
+        pass_hk
+            .expand(b"dead-drop/cpace/password/v1", &mut *pake_password)
+            .map_err(|_| CryptoError::KeyDerivationFailed)?;
 
         Ok(Self {
             host_to_client,
             client_room,
-            client_passphrase,
             has_passphrase,
             replay_window: Mutex::new(ReplayWindow::new()),
             room_secret: secret.clone(),
             canonical_onion: canonical,
-            passphrase: normalized_pass.map(|p| Zeroizing::new(p.to_string())),
+            pake_password,
         })
     }
 
-    /// Returns true if an optional verbal passphrase was mixed into HKDF-SHA256.
+    /// Returns true if an optional verbal passphrase is part of the CPace password.
     pub fn has_passphrase(&self) -> bool {
         self.has_passphrase
     }
@@ -504,8 +517,20 @@ impl RoomCipher {
         match key {
             BootstrapKey::HostToClient => &self.host_to_client,
             BootstrapKey::ClientRoom => &self.client_room,
-            BootstrapKey::ClientPassphrase => &self.client_passphrase,
         }
+    }
+
+    /// CPace generator for one handshake: a hash of the password, the onion (channel
+    /// identifier) and the host's random challenge (session id), mapped onto ristretto255.
+    fn cpace_generator(&self, sid: &[u8; 32]) -> RistrettoPoint {
+        let mut hasher = Sha512::new();
+        lv_update(&mut hasher, b"dead-drop/CPace-ristretto255-SHA512/v1");
+        lv_update(&mut hasher, &*self.pake_password);
+        lv_update(&mut hasher, self.canonical_onion.as_bytes());
+        lv_update(&mut hasher, sid);
+        let mut wide = Zeroizing::new([0u8; 64]);
+        wide.copy_from_slice(&hasher.finalize());
+        RistrettoPoint::from_uniform_bytes(&wide)
     }
 
     /// Encrypts `plaintext` with `aad` under `key` using a fresh random 96-bit nonce.
@@ -594,32 +619,51 @@ impl Drop for RoomCipher {
     fn drop(&mut self) {
         self.canonical_onion.zeroize();
         self.room_secret.zeroize();
-        if let Some(mut psk) = self.passphrase.take() {
-            psk.zeroize();
-        }
     }
 }
 
-/// Ephemeral X25519 keypair generated per connection in RAM (`EphemeralSecret` is `ZeroizeOnDrop`).
+/// Per-connection ephemeral secrets: an X25519 keypair (`EphemeralSecret` is `ZeroizeOnDrop`)
+/// and a CPace scalar, both bound to one handshake's session id.
 pub struct EphemeralKeyPair {
     secret: EphemeralSecret,
     public: PublicKey,
+    pake_scalar: Zeroizing<Scalar>,
+    pake_public: [u8; KEY_LEN],
+    sid: [u8; 32],
 }
 
-/// Directional ratcheted PFS session + 3-word SAS established after X25519 handshake.
+/// Directional ratcheted session, the 3-word SAS and the client's key-confirmation tag.
 pub struct PfsSession {
     pub send: SymmetricRatchet,
     pub recv: SymmetricRatchet,
     pub sas: String,
+    /// The client sends this and the host compares it. It only matches when both sides used
+    /// the same room secret and passphrase, which is how a wrong passphrase is detected.
+    pub client_confirm: [u8; 32],
 }
 
 impl EphemeralKeyPair {
-    /// Generates a fresh ephemeral X25519 keypair using the OS CSPRNG.
-    pub fn generate() -> Self {
+    /// Generates fresh X25519 and CPace secrets from the OS CSPRNG for the handshake whose
+    /// host challenge is `sid`.
+    pub fn generate(cipher: &RoomCipher, sid: &[u8; 32]) -> Self {
         // x25519-dalek 3 draws from the OS CSPRNG via `getrandom` directly.
         let secret = EphemeralSecret::random();
         let public = PublicKey::from(&secret);
-        Self { secret, public }
+
+        let mut wide = Zeroizing::new([0u8; 64]);
+        OsRng.fill_bytes(&mut *wide);
+        let pake_scalar = Zeroizing::new(Scalar::from_bytes_mod_order_wide(&wide));
+        let pake_public = (cipher.cpace_generator(sid) * *pake_scalar)
+            .compress()
+            .to_bytes();
+
+        Self {
+            secret,
+            public,
+            pake_scalar,
+            pake_public,
+            sid: *sid,
+        }
     }
 
     /// Returns the 32-byte X25519 public key.
@@ -627,59 +671,91 @@ impl EphemeralKeyPair {
         self.public.to_bytes()
     }
 
-    /// Consumes the ephemeral secret to perform X25519 ECDH with `peer_pub_bytes`,
-    /// deriving directional send/receive symmetric ratchets and the 3-word SAS.
+    /// Returns the 32-byte CPace public value.
+    pub fn pake_public(&self) -> [u8; KEY_LEN] {
+        self.pake_public
+    }
+
+    /// Consumes the ephemeral secrets: runs X25519 and CPace against the peer's values and
+    /// derives the directional ratchets, the SAS and the key-confirmation tag from both
+    /// results, the room secret and the full handshake transcript.
     pub fn complete_pfs(
         self,
         cipher: &RoomCipher,
         peer_pub_bytes: &[u8; KEY_LEN],
+        peer_pake_bytes: &[u8; KEY_LEN],
         is_host: bool,
     ) -> Result<PfsSession, CryptoError> {
-        let mut own_pub = self.public.to_bytes();
-        let (mut host_pub, mut client_pub) = if is_host {
+        let own_pub = self.public.to_bytes();
+        let (host_pub, client_pub) = if is_host {
             (own_pub, *peer_pub_bytes)
         } else {
             (*peer_pub_bytes, own_pub)
         };
-        own_pub.zeroize();
+        let (host_pake, client_pake) = if is_host {
+            (self.pake_public, *peer_pake_bytes)
+        } else {
+            (*peer_pake_bytes, self.pake_public)
+        };
+
+        // CPace: K = own scalar * peer value. A reflected, malformed or low-order value is
+        // rejected; ristretto255 has no small subgroup, so only the identity needs checking.
+        if peer_pake_bytes == &self.pake_public {
+            return Err(CryptoError::PakeFailed);
+        }
+        let peer_point = CompressedRistretto(*peer_pake_bytes)
+            .decompress()
+            .ok_or(CryptoError::PakeFailed)?;
+        let pake_shared = peer_point * *self.pake_scalar;
+        if pake_shared.is_identity() {
+            return Err(CryptoError::PakeFailed);
+        }
+        let pake_shared = Zeroizing::new(pake_shared.compress().to_bytes());
 
         let peer_pub = PublicKey::from(*peer_pub_bytes);
         let shared = self.secret.diffie_hellman(&peer_pub);
         if !shared.was_contributory() {
-            host_pub.zeroize();
-            client_pub.zeroize();
             return Err(CryptoError::NonContributoryKeyExchange);
         }
 
-        let mut salt_buf = Zeroizing::new(Vec::with_capacity(
-            22 + cipher.canonical_onion.len() + KEY_LEN * 2,
-        ));
-        salt_buf.extend_from_slice(b"dead-drop-pfs-salt-v2:");
-        salt_buf.extend_from_slice(cipher.canonical_onion.as_bytes());
-        salt_buf.extend_from_slice(&host_pub);
-        salt_buf.extend_from_slice(&client_pub);
-        let salt = Sha256::digest(&*salt_buf);
+        let mut th = Sha256::new();
+        lv_update(&mut th, b"dead-drop/transcript/v3");
+        lv_update(&mut th, cipher.canonical_onion.as_bytes());
+        lv_update(&mut th, &self.sid);
+        lv_update(&mut th, &host_pub);
+        lv_update(&mut th, &host_pake);
+        lv_update(&mut th, &client_pub);
+        lv_update(&mut th, &client_pake);
+        let transcript = th.finalize();
 
-        let pass_len = cipher.passphrase.as_ref().map_or(0, |p| p.len());
-        let mut ikm = Zeroizing::new(Vec::with_capacity(KEY_LEN * 2 + 5 + pass_len));
+        let mut ikm = Zeroizing::new(Vec::with_capacity(KEY_LEN * 3));
         ikm.extend_from_slice(cipher.room_secret.as_bytes());
         ikm.extend_from_slice(shared.as_bytes());
-        if let Some(pass) = &cipher.passphrase {
-            ikm.push(0x01);
-            let pass_bytes = pass.as_bytes();
-            ikm.extend_from_slice(&(pass_bytes.len() as u32).to_be_bytes());
-            ikm.extend_from_slice(pass_bytes);
-        } else {
-            ikm.push(0x00);
-        }
+        ikm.extend_from_slice(&*pake_shared);
 
-        let hk = Hkdf::<Sha256>::new(Some(salt.as_slice()), &ikm);
+        let hk = Hkdf::<Sha256>::new(Some(transcript.as_slice()), &ikm);
         let mut h2c_key = Zeroizing::new([0u8; KEY_LEN]);
         let mut c2h_key = Zeroizing::new([0u8; KEY_LEN]);
-        hk.expand(b"dead-drop/pfs/host-to-client-chain/v2", &mut *h2c_key)
-            .map_err(|_| CryptoError::KeyDerivationFailed)?;
-        hk.expand(b"dead-drop/pfs/client-to-host-chain/v2", &mut *c2h_key)
-            .map_err(|_| CryptoError::KeyDerivationFailed)?;
+        let mut client_confirm = [0u8; 32];
+        let mut sas_idx = Zeroizing::new([0u8; 3]);
+        for (info, out) in [
+            (
+                &b"dead-drop/pfs/host-to-client-chain/v3"[..],
+                &mut h2c_key[..],
+            ),
+            (
+                &b"dead-drop/pfs/client-to-host-chain/v3"[..],
+                &mut c2h_key[..],
+            ),
+            (
+                &b"dead-drop/pfs/client-confirm/v3"[..],
+                &mut client_confirm[..],
+            ),
+            (&b"dead-drop/sas-3word/v3"[..], &mut sas_idx[..]),
+        ] {
+            hk.expand(info, out)
+                .map_err(|_| CryptoError::KeyDerivationFailed)?;
+        }
 
         let (send, recv) = if is_host {
             (
@@ -693,44 +769,38 @@ impl EphemeralKeyPair {
             )
         };
 
-        let sas = derive_sas(
-            &cipher.canonical_onion,
-            &host_pub,
-            &client_pub,
-            shared.as_bytes(),
-        )?;
-
-        host_pub.zeroize();
-        client_pub.zeroize();
-
-        Ok(PfsSession { send, recv, sas })
+        Ok(PfsSession {
+            send,
+            recv,
+            sas: sas_words(&sas_idx),
+            client_confirm,
+        })
     }
 }
 
-/// Derives a deterministic 3-word SAS (`WORD1-WORD2-WORD3`) over the canonical onion host,
-/// both ephemeral X25519 public keys, and the X25519 ECDH shared secret.
-pub fn derive_sas(
-    onion_host: &str,
-    host_pub: &[u8; KEY_LEN],
-    client_pub: &[u8; KEY_LEN],
-    shared_secret: &[u8; KEY_LEN],
-) -> Result<String, CryptoError> {
-    let canonical = canonical_onion(onion_host);
-    let mut ikm = Zeroizing::new(Vec::with_capacity(canonical.len() + KEY_LEN * 3));
-    ikm.extend_from_slice(canonical.as_bytes());
-    ikm.extend_from_slice(host_pub);
-    ikm.extend_from_slice(client_pub);
-    ikm.extend_from_slice(shared_secret);
-
-    let hk = Hkdf::<Sha256>::new(Some(b"dead-drop-sas-salt-v1"), &ikm);
-    let mut idx = Zeroizing::new([0u8; 3]);
-    hk.expand(b"dead-drop/sas-3word/v1", &mut *idx)
-        .map_err(|_| CryptoError::KeyDerivationFailed)?;
-
-    Ok(format!(
+/// Formats three bytes as a `WORD1-WORD2-WORD3` Short Authentication String.
+fn sas_words(idx: &[u8; 3]) -> String {
+    format!(
         "{}-{}-{}",
         SAS_WORDS[idx[0] as usize], SAS_WORDS[idx[1] as usize], SAS_WORDS[idx[2] as usize]
-    ))
+    )
+}
+
+/// The host's commitment to its X25519 and CPace public values, sent before it sees the
+/// client's. Because the host cannot change its values afterwards and the client picks its
+/// own before seeing them, an active attacker gets one 2^-24 chance per attempt at matching
+/// SAS words instead of being able to search for a collision.
+pub fn host_commitment(
+    sid: &[u8; 32],
+    host_pub: &[u8; KEY_LEN],
+    host_pake: &[u8; KEY_LEN],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    lv_update(&mut h, b"dead-drop/host-commitment/v1");
+    lv_update(&mut h, sid);
+    lv_update(&mut h, host_pub);
+    lv_update(&mut h, host_pake);
+    h.finalize().into()
 }
 
 /// Symmetric KDF chain ratchet (`HKDF-SHA256`) that derives a fresh per-frame ChaCha20-Poly1305
@@ -888,40 +958,21 @@ pub fn unpad_frame(padded: &[u8]) -> Result<UnpaddedFrame, CryptoError> {
     }
 }
 
-/// Computes the 32-byte challenge response tag binding the challenge and both ephemeral X25519 keys.
+/// Computes the 32-byte tag that binds the client's hello to this handshake's challenge and
+/// the host's commitment, so it cannot be replayed into another handshake.
 pub fn compute_handshake_auth_tag(
     challenge: &[u8; 32],
-    host_pub: &[u8; KEY_LEN],
+    host_commit: &[u8; 32],
     client_pub: &[u8; KEY_LEN],
+    client_pake: &[u8; KEY_LEN],
 ) -> [u8; 32] {
-    let mut buf = Zeroizing::new(Vec::with_capacity(18 + 32 * 3));
-    buf.extend_from_slice(b"dead-drop-auth-v3:");
-    buf.extend_from_slice(challenge);
-    buf.extend_from_slice(host_pub);
-    buf.extend_from_slice(client_pub);
-    let digest = Sha256::digest(&*buf);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
-}
-
-/// Computes the 32-byte tag that proves knowledge of the passphrase for this handshake. It is
-/// sealed under `BootstrapKey::ClientPassphrase`, so only a client holding the right passphrase
-/// can produce a frame the host accepts.
-pub fn compute_passphrase_proof_tag(
-    challenge: &[u8; 32],
-    host_pub: &[u8; KEY_LEN],
-    client_pub: &[u8; KEY_LEN],
-) -> [u8; 32] {
-    let mut buf = Zeroizing::new(Vec::with_capacity(24 + 32 * 3));
-    buf.extend_from_slice(b"dead-drop-pass-proof-v2:");
-    buf.extend_from_slice(challenge);
-    buf.extend_from_slice(host_pub);
-    buf.extend_from_slice(client_pub);
-    let digest = Sha256::digest(&*buf);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    let mut h = Sha256::new();
+    lv_update(&mut h, b"dead-drop/client-auth/v4");
+    lv_update(&mut h, challenge);
+    lv_update(&mut h, host_commit);
+    lv_update(&mut h, client_pub);
+    lv_update(&mut h, client_pake);
+    h.finalize().into()
 }
 
 /// Compares two 32-byte tags without an early exit.
@@ -945,88 +996,60 @@ mod tests {
 
         let aad = b"frame-len-42";
         let frame = c1
-            .encrypt(BootstrapKey::ClientPassphrase, aad, b"meet at 0300")
+            .encrypt(BootstrapKey::ClientRoom, aad, b"meet at 0300")
             .unwrap();
-        let plain = c2
-            .decrypt(BootstrapKey::ClientPassphrase, aad, &frame)
-            .unwrap();
+        let plain = c2.decrypt(BootstrapKey::ClientRoom, aad, &frame).unwrap();
         assert_eq!(&*plain, b"meet at 0300");
         assert!(!c1.has_passphrase());
     }
 
     #[test]
-    fn passphrase_and_onion_binding_enforced() {
+    fn onion_binding_and_aad_enforced() {
         let secret = RoomSecret::generate();
         let host = RoomCipher::derive(&secret, TEST_ONION, Some("amber-fox")).unwrap();
-        let wrong_pass = RoomCipher::derive(&secret, TEST_ONION, Some("wrong-fox")).unwrap();
-        let no_pass = RoomCipher::derive(&secret, TEST_ONION, None).unwrap();
         let wrong_onion = RoomCipher::derive(&secret, OTHER_ONION, Some("amber-fox")).unwrap();
+        let other_secret =
+            RoomCipher::derive(&RoomSecret::generate(), TEST_ONION, Some("amber-fox")).unwrap();
         assert!(host.has_passphrase());
 
-        // Passphrase proofs only open with the same passphrase and onion.
-        let ct = wrong_pass
-            .encrypt(BootstrapKey::ClientPassphrase, b"aad", b"payload")
-            .unwrap();
-        assert_eq!(
-            host.decrypt(BootstrapKey::ClientPassphrase, b"aad", &ct)
-                .unwrap_err(),
-            CryptoError::DecryptionFailed
-        );
-        let ct = no_pass
-            .encrypt(BootstrapKey::ClientPassphrase, b"aad", b"payload")
-            .unwrap();
-        assert_eq!(
-            host.decrypt(BootstrapKey::ClientPassphrase, b"aad", &ct)
-                .unwrap_err(),
-            CryptoError::DecryptionFailed
-        );
-        let ct = wrong_onion
+        for sender in [&wrong_onion, &other_secret] {
+            let ct = sender
+                .encrypt(BootstrapKey::ClientRoom, b"aad", b"payload")
+                .unwrap();
+            assert_eq!(
+                host.decrypt(BootstrapKey::ClientRoom, b"aad", &ct)
+                    .unwrap_err(),
+                CryptoError::DecryptionFailed
+            );
+        }
+        let ct = host
             .encrypt(BootstrapKey::ClientRoom, b"aad", b"payload")
             .unwrap();
         assert_eq!(
-            host.decrypt(BootstrapKey::ClientRoom, b"aad", &ct)
-                .unwrap_err(),
-            CryptoError::DecryptionFailed
-        );
-        let ct = host
-            .encrypt(BootstrapKey::ClientPassphrase, b"aad", b"payload")
-            .unwrap();
-        assert_eq!(
-            host.decrypt(BootstrapKey::ClientPassphrase, b"tampered-aad", &ct)
+            host.decrypt(BootstrapKey::ClientRoom, b"tampered-aad", &ct)
                 .unwrap_err(),
             CryptoError::DecryptionFailed
         );
     }
 
-    /// Frames the host sends must not depend on the passphrase: otherwise anyone holding the
-    /// Room Key could record one and test passphrase guesses offline.
+    /// Bootstrap frames must not depend on the passphrase: otherwise anyone holding the Room
+    /// Key could record one and test passphrase guesses offline.
     #[test]
-    fn host_frames_are_independent_of_passphrase() {
+    fn bootstrap_frames_are_independent_of_passphrase() {
         let secret = RoomSecret::generate();
         let host = RoomCipher::derive(&secret, TEST_ONION, Some("amber-fox")).unwrap();
-        let guesser = RoomCipher::derive(&secret, TEST_ONION, Some("any-guess")).unwrap();
-
-        let ct = host
-            .encrypt(BootstrapKey::HostToClient, b"aad", b"challenge")
-            .unwrap();
-        // Every guess opens it equally, so it carries no information about the passphrase.
-        assert_eq!(
-            &*guesser
-                .decrypt(BootstrapKey::HostToClient, b"aad", &ct)
-                .unwrap(),
-            b"challenge"
-        );
+        for key in [BootstrapKey::HostToClient, BootstrapKey::ClientRoom] {
+            let ct = host.encrypt(key, b"aad", b"frame").unwrap();
+            let guesser = RoomCipher::derive(&secret, TEST_ONION, Some("any-guess")).unwrap();
+            assert_eq!(&*guesser.decrypt(key, b"aad", &ct).unwrap(), b"frame");
+        }
     }
 
     #[test]
-    fn bootstrap_keys_are_separated_by_direction_and_purpose() {
+    fn bootstrap_keys_are_separated_by_direction() {
         let secret = RoomSecret::generate();
         let a = RoomCipher::derive(&secret, TEST_ONION, None).unwrap();
-        let keys = [
-            BootstrapKey::HostToClient,
-            BootstrapKey::ClientRoom,
-            BootstrapKey::ClientPassphrase,
-        ];
+        let keys = [BootstrapKey::HostToClient, BootstrapKey::ClientRoom];
         for seal in keys {
             let ct = a.encrypt(seal, b"aad", b"frame").unwrap();
             for open in keys {
@@ -1070,11 +1093,10 @@ mod tests {
         secret.zeroize();
         assert_eq!(secret.as_bytes(), &[0u8; KEY_LEN]);
 
-        let auth = compute_handshake_auth_tag(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
-        let pass = compute_passphrase_proof_tag(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
-        assert_ne!(auth, pass);
+        let auth = compute_handshake_auth_tag(&[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x44; 32]);
+        let other = compute_handshake_auth_tag(&[0x11; 32], &[0x22; 32], &[0x33; 32], &[0x45; 32]);
         assert!(tags_equal(&auth, &auth));
-        assert!(!tags_equal(&auth, &pass));
+        assert!(!tags_equal(&auth, &other));
     }
 
     #[test]
@@ -1087,26 +1109,40 @@ mod tests {
         }
     }
 
+    /// Runs both sides of the key exchange and returns (host, client) sessions.
+    fn handshake(
+        host_cipher: &RoomCipher,
+        client_cipher: &RoomCipher,
+    ) -> (
+        Result<PfsSession, CryptoError>,
+        Result<PfsSession, CryptoError>,
+    ) {
+        let mut sid = [0u8; 32];
+        OsRng.fill_bytes(&mut sid);
+        let host = EphemeralKeyPair::generate(host_cipher, &sid);
+        let client = EphemeralKeyPair::generate(client_cipher, &sid);
+        let (hp, hk) = (host.public_bytes(), host.pake_public());
+        let (cp, ck) = (client.public_bytes(), client.pake_public());
+        (
+            host.complete_pfs(host_cipher, &cp, &ck, true),
+            client.complete_pfs(client_cipher, &hp, &hk, false),
+        )
+    }
+
     #[test]
-    fn x25519_pfs_and_sas_match_and_mitm_mismatch() {
+    fn x25519_cpace_session_and_sas_match_and_mitm_mismatch() {
         let secret = RoomSecret::generate();
         let host_cipher = RoomCipher::derive(&secret, TEST_ONION, Some("verbena")).unwrap();
         let client_cipher = RoomCipher::derive(&secret, TEST_ONION, Some("verbena")).unwrap();
 
-        let host_eph = EphemeralKeyPair::generate();
-        let client_eph = EphemeralKeyPair::generate();
-        let host_pub = host_eph.public_bytes();
-        let client_pub = client_eph.public_bytes();
-
-        let mut host_sess = host_eph
-            .complete_pfs(&host_cipher, &client_pub, true)
-            .unwrap();
-        let mut client_sess = client_eph
-            .complete_pfs(&client_cipher, &host_pub, false)
-            .unwrap();
-
+        let (host_sess, client_sess) = handshake(&host_cipher, &client_cipher);
+        let (mut host_sess, mut client_sess) = (host_sess.unwrap(), client_sess.unwrap());
         assert_eq!(host_sess.sas, client_sess.sas);
         assert_eq!(host_sess.sas.split('-').count(), 3);
+        assert!(tags_equal(
+            &host_sess.client_confirm,
+            &client_sess.client_confirm
+        ));
 
         // Directional ratcheted communication works
         let padded = pad_chat_frame(b"hello pfs").unwrap();
@@ -1117,20 +1153,19 @@ mod tests {
             UnpaddedFrame::Chat(Zeroizing::new(b"hello pfs".to_vec()))
         );
 
-        // Tampered / MITM ephemeral key produces different SAS and incompatible keys
-        let mitm_eph = EphemeralKeyPair::generate();
-        let mitm_pub = mitm_eph.public_bytes();
-        let real_host = EphemeralKeyPair::generate();
-        let real_client = EphemeralKeyPair::generate();
-        let real_host_pub = real_host.public_bytes();
-
+        // An attacker who substitutes its own values produces different SAS and keys.
+        let sid = [9u8; 32];
+        let real_host = EphemeralKeyPair::generate(&host_cipher, &sid);
+        let real_client = EphemeralKeyPair::generate(&client_cipher, &sid);
+        let mitm = EphemeralKeyPair::generate(&client_cipher, &sid);
+        let (mp, mk) = (mitm.public_bytes(), mitm.pake_public());
+        let (rp, rk) = (real_host.public_bytes(), real_host.pake_public());
         let mut host_mitm = real_host
-            .complete_pfs(&host_cipher, &mitm_pub, true)
+            .complete_pfs(&host_cipher, &mp, &mk, true)
             .unwrap();
         let mut client_mitm = real_client
-            .complete_pfs(&client_cipher, &real_host_pub, false)
+            .complete_pfs(&client_cipher, &rp, &rk, false)
             .unwrap();
-
         assert_ne!(host_mitm.sas, client_mitm.sas);
         let ct_mitm = host_mitm
             .send
@@ -1140,6 +1175,65 @@ mod tests {
             client_mitm.recv.open(b"1040", &ct_mitm).unwrap_err(),
             CryptoError::DecryptionFailed
         );
+    }
+
+    /// A wrong passphrase gives a different confirmation tag and different keys, so the host
+    /// detects it and the two sides cannot talk.
+    #[test]
+    fn cpace_wrong_passphrase_is_detected() {
+        let secret = RoomSecret::generate();
+        let host_cipher = RoomCipher::derive(&secret, TEST_ONION, Some("verbena")).unwrap();
+        for wrong in [Some("verbenA"), Some("guess"), None] {
+            let client_cipher = RoomCipher::derive(&secret, TEST_ONION, wrong).unwrap();
+            let (h, c) = handshake(&host_cipher, &client_cipher);
+            let (h, c) = (h.unwrap(), c.unwrap());
+            assert!(!tags_equal(&h.client_confirm, &c.client_confirm));
+        }
+        // No passphrase on either side still works.
+        let a = RoomCipher::derive(&secret, TEST_ONION, None).unwrap();
+        let b = RoomCipher::derive(&secret, TEST_ONION, Some("")).unwrap();
+        let (h, c) = handshake(&a, &b);
+        assert!(tags_equal(
+            &h.unwrap().client_confirm,
+            &c.unwrap().client_confirm
+        ));
+    }
+
+    /// The CPace public value must look the same whatever the passphrase is: it is a random
+    /// group element either way, so it reveals nothing that could be used to test guesses.
+    #[test]
+    fn cpace_values_differ_per_handshake_and_reject_bad_points() {
+        let secret = RoomSecret::generate();
+        let cipher = RoomCipher::derive(&secret, TEST_ONION, Some("verbena")).unwrap();
+        let sid = [3u8; 32];
+        let a = EphemeralKeyPair::generate(&cipher, &sid);
+        let b = EphemeralKeyPair::generate(&cipher, &sid);
+        assert_ne!(a.pake_public(), b.pake_public());
+        let bp = b.public_bytes();
+
+        // The identity point (all zeros), an invalid encoding and a reflected value are refused.
+        for case in 0..3 {
+            let k = EphemeralKeyPair::generate(&cipher, &sid);
+            let bad = match case {
+                0 => [0u8; 32],
+                1 => [0xFF; 32],
+                _ => k.pake_public(),
+            };
+            assert_eq!(
+                k.complete_pfs(&cipher, &bp, &bad, true).err(),
+                Some(CryptoError::PakeFailed)
+            );
+        }
+        drop(a);
+    }
+
+    #[test]
+    fn host_commitment_binds_both_values_and_the_session() {
+        let base = host_commitment(&[1; 32], &[2; 32], &[3; 32]);
+        assert_ne!(base, host_commitment(&[0; 32], &[2; 32], &[3; 32]));
+        assert_ne!(base, host_commitment(&[1; 32], &[0; 32], &[3; 32]));
+        assert_ne!(base, host_commitment(&[1; 32], &[2; 32], &[0; 32]));
+        assert_eq!(base, host_commitment(&[1; 32], &[2; 32], &[3; 32]));
     }
 
     #[test]

@@ -17,6 +17,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAX_SCROLLBACK: usize = 2000;
 const CLIPBOARD_WIPE_SECS: u64 = 15;
+/// Input box capacity. The buffer is allocated once at this size and never grows, so typing
+/// a passphrase or Room Key never leaves reallocated copies of it in freed memory.
+pub const MAX_INPUT_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryKind {
@@ -37,6 +40,29 @@ impl EntryKind {
         )
     }
 }
+
+/// Overwrites `slot` with `value`, zeroizing the old contents first.
+fn replace_zeroizing(slot: &mut String, value: String) {
+    slot.zeroize();
+    *slot = value;
+}
+
+/// Like [`replace_zeroizing`], for optional strings.
+fn replace_zeroizing_opt(slot: &mut Option<String>, value: Option<String>) {
+    if let Some(old) = slot.as_mut() {
+        old.zeroize();
+    }
+    *slot = value;
+}
+
+/// A room event tagged with the generation of the room that sent it.
+pub type TaggedRoomEvent = (u64, RoomEvent);
+
+/// Generation for events that are not tied to a room (e.g. the clipboard wipe notice).
+const ANY_ROOM_GENERATION: u64 = u64::MAX;
+
+/// A wall-clock jump this much larger than the monotonic clock's is treated as a suspend.
+const SUSPEND_DETECT_SLACK: Duration = Duration::from_secs(2);
 
 /// Single in-RAM chat or log entry; zeroized immediately when evicted, expired, or wiped.
 pub struct ChatEntry {
@@ -126,19 +152,30 @@ pub struct AppState {
 
     pub last_real_activity: Instant,
     pub decoy_tick: u64,
+    /// Random per-activation seed so the fake process list is not the same every time.
+    pub decoy_seed: u64,
+    /// Highlighted row in the fake process list (moved with the arrow keys).
+    pub decoy_selected: usize,
 
     pub should_quit: bool,
     pub panic_wiped: bool,
 
     room_cmd_tx: Option<mpsc::UnboundedSender<RoomCommand>>,
     room_task: Option<JoinHandle<()>>,
-    room_evt_tx: mpsc::UnboundedSender<RoomEvent>,
+    room_evt_tx: mpsc::UnboundedSender<TaggedRoomEvent>,
+    /// Bumped for every new room and every teardown; events from older rooms are ignored,
+    /// so a late `Closed` from a previous room cannot tear down the current one.
+    room_generation: u64,
+    /// Last (monotonic, wall-clock) reading, used to notice time spent suspended.
+    last_clock_check: Option<(Instant, SystemTime)>,
+    /// Suspended time since the last key press, added to the idle time.
+    idle_credit: Duration,
     clipboard_wipe_task: Option<JoinHandle<()>>,
     clipboard_dirty: bool,
 }
 
 impl AppState {
-    pub fn new(config: AppConfig, room_evt_tx: mpsc::UnboundedSender<RoomEvent>) -> Self {
+    pub fn new(config: AppConfig, room_evt_tx: mpsc::UnboundedSender<TaggedRoomEvent>) -> Self {
         let has_passphrase = config.passphrase.as_ref().is_some_and(|p| !p.is_empty());
 
         let mut app = Self {
@@ -159,17 +196,22 @@ impl AppState {
             has_passphrase,
             tor_status: "STANDBY".to_string(),
             peer_sas: Vec::new(),
-            input: String::new(),
+            input: String::with_capacity(MAX_INPUT_BYTES),
             cursor_char_idx: 0,
             chat_entries: VecDeque::with_capacity(256),
             scroll_from_bottom: 0,
             last_real_activity: Instant::now(),
             decoy_tick: 0,
+            decoy_seed: 0,
+            decoy_selected: 0,
             should_quit: false,
             panic_wiped: false,
             room_cmd_tx: None,
             room_task: None,
             room_evt_tx,
+            room_generation: 0,
+            last_clock_check: None,
+            idle_credit: Duration::ZERO,
             clipboard_wipe_task: None,
             clipboard_dirty: false,
         };
@@ -236,9 +278,12 @@ impl AppState {
     pub async fn start_host(&mut self) {
         self.teardown_active_room(false).await;
         self.mode = AppMode::Connecting;
-        self.alias = "anon-1".to_string();
+        replace_zeroizing(&mut self.alias, "anon-1".to_string());
         self.last_real_activity = Instant::now();
-        self.tor_status = format!("BOOTING v3 ONION ({})...", self.control_addr);
+        replace_zeroizing(
+            &mut self.tor_status,
+            format!("BOOTING v3 ONION ({})...", self.control_addr),
+        );
         self.push_entry(
             EntryKind::System,
             "TOR",
@@ -256,22 +301,43 @@ impl AppState {
             self.max_peers,
             self.chaff_interval_ms,
             cmd_rx,
-            self.room_evt_tx.clone(),
+            self.new_room_event_sender(),
         )
         .await;
 
+        let _ = cmd_tx.send(RoomCommand::SetMessageTtl(self.ttl_secs));
         self.room_cmd_tx = Some(cmd_tx);
         self.room_task = Some(handle);
+    }
+
+    /// Starts a new room generation and returns the event sender for that room. Its events
+    /// reach the UI tagged with the generation, so stale events can be recognised.
+    fn new_room_event_sender(&mut self) -> mpsc::UnboundedSender<RoomEvent> {
+        self.room_generation = self.room_generation.wrapping_add(1) % ANY_ROOM_GENERATION;
+        let generation = self.room_generation;
+        let outer = self.room_evt_tx.clone();
+        let (tx, mut rx) = mpsc::unbounded_channel::<RoomEvent>();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if outer.send((generation, ev)).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
     }
 
     /// Joins an ephemeral `.onion` room strictly via Tor SOCKS5 using a `RoomToken`.
     pub async fn start_join(&mut self, token: RoomToken) {
         self.teardown_active_room(false).await;
         self.mode = AppMode::Connecting;
-        self.alias = "anon-?".to_string();
+        replace_zeroizing(&mut self.alias, "anon-?".to_string());
         self.last_real_activity = Instant::now();
-        self.masked_onion = Some(token.masked_onion());
-        self.tor_status = format!("SOCKS5 -> {}", token.masked_onion());
+        replace_zeroizing_opt(&mut self.masked_onion, Some(token.masked_onion()));
+        replace_zeroizing(
+            &mut self.tor_status,
+            format!("SOCKS5 -> {}", token.masked_onion()),
+        );
         self.active_token = Some(token.clone());
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -281,10 +347,11 @@ impl AppState {
             self.passphrase.clone(),
             self.chaff_interval_ms,
             cmd_rx,
-            self.room_evt_tx.clone(),
+            self.new_room_event_sender(),
         )
         .await;
 
+        let _ = cmd_tx.send(RoomCommand::SetMessageTtl(self.ttl_secs));
         self.room_cmd_tx = Some(cmd_tx);
         self.room_task = Some(handle);
     }
@@ -310,6 +377,14 @@ impl AppState {
         }
     }
 
+    /// Processes a room event from the shared channel, ignoring events from rooms that have
+    /// since been replaced or torn down.
+    pub fn handle_tagged_room_event(&mut self, (generation, event): TaggedRoomEvent) {
+        if generation == ANY_ROOM_GENERATION || generation == self.room_generation {
+            self.handle_room_event(event);
+        }
+    }
+
     /// Processes async room lifecycle and chat events.
     pub fn handle_room_event(&mut self, event: RoomEvent) {
         if self.mode == AppMode::Decoy {
@@ -324,13 +399,16 @@ impl AppState {
                 has_passphrase,
             } => {
                 self.mode = AppMode::Hosting;
-                self.alias = alias;
+                replace_zeroizing(&mut self.alias, alias);
                 self.locked = locked;
                 self.peer_count = peer_count;
                 self.has_passphrase = has_passphrase;
                 self.clear_peer_sas();
-                self.masked_onion = Some(token.masked_onion());
-                self.tor_status = format!("HOST {}", token.masked_onion());
+                replace_zeroizing_opt(&mut self.masked_onion, Some(token.masked_onion()));
+                replace_zeroizing(
+                    &mut self.tor_status,
+                    format!("HOST {}", token.masked_onion()),
+                );
                 self.active_token = Some(token);
                 self.last_real_activity = Instant::now();
 
@@ -352,14 +430,14 @@ impl AppState {
                 sas,
             } => {
                 self.mode = AppMode::Joined;
-                self.alias = alias.clone();
-                self.masked_onion = Some(masked_onion.clone());
+                replace_zeroizing(&mut self.alias, alias.clone());
+                replace_zeroizing_opt(&mut self.masked_onion, Some(masked_onion.clone()));
                 self.locked = locked;
                 self.peer_count = peer_count;
                 self.has_passphrase = has_passphrase;
                 self.clear_peer_sas();
                 self.peer_sas.push(("host".to_string(), sas.clone()));
-                self.tor_status = format!("TOR {masked_onion}");
+                replace_zeroizing(&mut self.tor_status, format!("TOR {masked_onion}"));
                 self.last_real_activity = Instant::now();
 
                 self.push_entry(
@@ -414,17 +492,17 @@ impl AppState {
                 let was_connecting_host =
                     self.mode == AppMode::Connecting && self.masked_onion.is_none();
                 self.mode = AppMode::Standby;
-                self.alias = "standby".to_string();
+                replace_zeroizing(&mut self.alias, "standby".to_string());
                 self.locked = false;
                 self.peer_count = 0;
                 self.clear_peer_sas();
-                self.tor_status = "STANDBY".to_string();
+                replace_zeroizing(&mut self.tor_status, "STANDBY".to_string());
                 self.room_cmd_tx = None;
                 self.room_task = None;
                 if let Some(mut tok) = self.active_token.take() {
                     tok.zeroize();
                 }
-                self.masked_onion = None;
+                replace_zeroizing_opt(&mut self.masked_onion, None);
 
                 self.push_entry(EntryKind::Error, "CLOSED", reason);
                 if was_connecting_host {
@@ -442,26 +520,67 @@ impl AppState {
     /// Dead Man's Switch.
     pub fn note_local_activity(&mut self) {
         self.last_real_activity = Instant::now();
+        self.idle_credit = Duration::ZERO;
     }
 
     /// Expires TTL-elapsed messages (zeroizing their RAM) and enforces the Dead Man's Switch.
     /// Returns `true` if the idle timeout triggered `panic_wipe()`.
     pub async fn check_timers(&mut self, now: Instant) -> bool {
+        self.check_timers_at(now, SystemTime::now()).await
+    }
+
+    /// [`Self::check_timers`] with an explicit wall-clock reading.
+    ///
+    /// `Instant` does not advance while the machine is suspended on Linux and macOS, so a
+    /// laptop closed with 25 s of TTL left would otherwise show the messages again hours
+    /// later. Time the wall clock gained over the monotonic clock is counted as elapsed:
+    /// message deadlines are pulled forward by it and it is added to the idle time.
+    pub async fn check_timers_at(&mut self, now: Instant, wall: SystemTime) -> bool {
         if self.mode == AppMode::Decoy {
             self.decoy_tick = self.decoy_tick.wrapping_add(1);
             return false;
         }
 
+        if let Some((last_mono, last_wall)) = self.last_clock_check {
+            let mono = now.saturating_duration_since(last_mono);
+            if let Some(gap) = wall
+                .duration_since(last_wall)
+                .ok()
+                .and_then(|w| w.checked_sub(mono))
+                .filter(|gap| *gap > SUSPEND_DETECT_SLACK)
+            {
+                self.apply_suspend_gap(now, gap);
+            }
+        }
+        self.last_clock_check = Some((now, wall));
+
         self.purge_expired_messages(now);
 
         if self.idle_timeout_secs > 0
-            && now.saturating_duration_since(self.last_real_activity)
+            && now
+                .saturating_duration_since(self.last_real_activity)
+                .saturating_add(self.idle_credit)
                 >= Duration::from_secs(self.idle_timeout_secs)
         {
             self.panic_wipe().await;
             return true;
         }
         false
+    }
+
+    /// Counts `gap` of suspended time as elapsed for TTLs and the idle timer.
+    fn apply_suspend_gap(&mut self, now: Instant, gap: Duration) {
+        self.idle_credit = self.idle_credit.saturating_add(gap);
+        for entry in &mut self.chat_entries {
+            if let Some(exp) = entry.expires_at {
+                let remaining = exp.saturating_duration_since(now);
+                entry.expires_at = Some(if remaining <= gap {
+                    now
+                } else {
+                    now + (remaining - gap)
+                });
+            }
+        }
     }
 
     /// Zeroizes and removes all expired entries whose TTL has elapsed at `now`.
@@ -487,7 +606,10 @@ impl AppState {
 
     /// Submits the current input box as a slash command or encrypted chat message.
     pub async fn submit_input(&mut self) {
-        let raw = Zeroizing::new(std::mem::take(&mut self.input));
+        let raw = Zeroizing::new(std::mem::replace(
+            &mut self.input,
+            String::with_capacity(MAX_INPUT_BYTES),
+        ));
         self.cursor_char_idx = 0;
 
         let trimmed = raw.trim();
@@ -689,6 +811,9 @@ impl AppState {
                 match parsed {
                     Ok(secs) => {
                         self.ttl_secs = secs;
+                        if let Some(tx) = &self.room_cmd_tx {
+                            let _ = tx.send(RoomCommand::SetMessageTtl(secs));
+                        }
                         let now = Instant::now();
                         for entry in &mut self.chat_entries {
                             if entry.kind.is_ephemeral_secret() {
@@ -735,7 +860,11 @@ impl AppState {
                         self.push_entry(
                             EntryKind::Security,
                             "USB",
-                            format!("Exported Room Key to '{arg}' (chmod 0600 on Unix)."),
+                            if cfg!(windows) {
+                                format!("Exported Room Key to '{arg}'. Windows: the file inherits the folder's permissions; keep it on removable media you control.")
+                            } else {
+                                format!("Exported Room Key to new file '{arg}' (mode 0600).")
+                            },
                         );
                     }
                     Err(e) => {
@@ -894,12 +1023,15 @@ impl AppState {
                 self.clipboard_wipe_task = Some(tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(CLIPBOARD_WIPE_SECS)).await;
                     let _ = tokio::task::spawn_blocking(wipe_system_clipboard).await;
-                    let _ = evt_tx.send(RoomEvent::Notice {
-                        is_error: false,
-                        text: format!(
-                            "[CLIP] Clipboard auto-wiped ({CLIPBOARD_WIPE_SECS}s elapsed)."
-                        ),
-                    });
+                    let _ = evt_tx.send((
+                        ANY_ROOM_GENERATION,
+                        RoomEvent::Notice {
+                            is_error: false,
+                            text: format!(
+                                "[CLIP] Clipboard auto-wiped ({CLIPBOARD_WIPE_SECS}s elapsed)."
+                            ),
+                        },
+                    ));
                 }));
             }
             Ok(Err(e)) => {
@@ -972,6 +1104,8 @@ impl AppState {
     }
 
     async fn teardown_active_room(&mut self, panic_wipe: bool) {
+        // Anything the old room still sends (e.g. its `Closed`) is now stale.
+        self.room_generation = self.room_generation.wrapping_add(1) % ANY_ROOM_GENERATION;
         if let Some(tx) = self.room_cmd_tx.take() {
             let _ = tx.send(RoomCommand::Shutdown { panic_wipe });
         }
@@ -989,7 +1123,7 @@ impl AppState {
             tok.zeroize();
         }
         self.clear_peer_sas();
-        self.masked_onion = None;
+        replace_zeroizing_opt(&mut self.masked_onion, None);
         self.locked = false;
         self.peer_count = 0;
         self.mode = AppMode::Standby;
@@ -1011,6 +1145,8 @@ impl AppState {
         self.teardown_active_room(true).await;
         self.mode = AppMode::Decoy;
         self.decoy_tick = 0;
+        self.decoy_seed = rand::random();
+        self.decoy_selected = 0;
         self.panic_wiped = false;
         self.should_quit = false;
     }
@@ -1018,6 +1154,9 @@ impl AppState {
     // --- Input editing & scrolling helpers ---
 
     pub fn insert_char(&mut self, ch: char) {
+        if self.input.len() + ch.len_utf8() > MAX_INPUT_BYTES {
+            return;
+        }
         let byte_idx = char_to_byte_idx(&self.input, self.cursor_char_idx);
         self.input.insert(byte_idx, ch);
         self.cursor_char_idx += 1;
@@ -1147,6 +1286,66 @@ mod tests {
             },
             evt_tx,
         )
+    }
+
+    /// Time spent suspended (wall clock jumps, monotonic clock does not) counts towards
+    /// message TTLs and the idle timer.
+    #[tokio::test]
+    async fn suspend_counts_towards_ttl_and_idle_timeout() {
+        let mut app = test_app(); // ttl 30 s, idle 600 s
+        let t0 = Instant::now();
+        let w0 = SystemTime::now();
+        app.note_local_activity();
+        assert!(!app.check_timers_at(t0, w0).await);
+        app.push_entry_at(EntryKind::ChatPeer, "anon-2", "before lid closed", t0);
+
+        // 1 s of monotonic time but 5 minutes of wall-clock time: the TTL is long gone.
+        let t1 = t0 + Duration::from_secs(1);
+        let w1 = w0 + Duration::from_secs(300);
+        assert!(!app.check_timers_at(t1, w1).await);
+        assert!(!app
+            .chat_entries
+            .iter()
+            .any(|e| e.body == "before lid closed"));
+
+        // Another 6 minutes asleep pushes the idle time past 600 s: panic wipe.
+        let t2 = t1 + Duration::from_secs(1);
+        let w2 = w1 + Duration::from_secs(360);
+        assert!(app.check_timers_at(t2, w2).await);
+        assert!(app.panic_wiped);
+    }
+
+    /// Events from a room that has since been replaced must not touch the current room.
+    #[tokio::test]
+    async fn stale_room_events_are_ignored() {
+        let mut app = test_app();
+        app.room_generation = 5;
+        app.mode = AppMode::Joined;
+        app.handle_tagged_room_event((
+            4,
+            RoomEvent::Closed {
+                reason: "old room".into(),
+            },
+        ));
+        assert_eq!(app.mode, AppMode::Joined);
+        app.handle_tagged_room_event((
+            5,
+            RoomEvent::Closed {
+                reason: "current room".into(),
+            },
+        ));
+        assert_eq!(app.mode, AppMode::Standby);
+    }
+
+    #[tokio::test]
+    async fn input_buffer_never_grows_past_its_capacity() {
+        let mut app = test_app();
+        let cap = app.input.capacity();
+        for _ in 0..(MAX_INPUT_BYTES + 100) {
+            app.insert_char('x');
+        }
+        assert_eq!(app.input.len(), MAX_INPUT_BYTES);
+        assert_eq!(app.input.capacity(), cap);
     }
 
     #[tokio::test]

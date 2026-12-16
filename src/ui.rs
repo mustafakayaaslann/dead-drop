@@ -130,6 +130,10 @@ fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     frame.render_widget(bar, area);
 }
 
+/// Most display lines one message may take; a message made of hundreds of newlines would
+/// otherwise flood the screen and slow every redraw.
+const MAX_LINES_PER_ENTRY: usize = 40;
+
 /// Builds chat lines that borrow message bodies, Room Keys and QR rows straight from `app`
 /// instead of copying them: copies made here on every frame would sit in freed heap memory
 /// without ever being zeroized.
@@ -212,8 +216,9 @@ fn render_chat_area(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         let prefix_chars = prefix.chars().count();
         let avail_first = inner_width.saturating_sub(prefix_chars).max(16);
         let wrapped = wrap_text(&entry.body, avail_first, inner_width.max(16));
+        let hidden = wrapped.len().saturating_sub(MAX_LINES_PER_ENTRY);
 
-        for (idx, chunk) in wrapped.into_iter().enumerate() {
+        for (idx, chunk) in wrapped.into_iter().take(MAX_LINES_PER_ENTRY).enumerate() {
             if idx == 0 {
                 lines.push(Line::from(vec![
                     Span::styled(prefix.clone(), prefix_style),
@@ -226,12 +231,25 @@ fn render_chat_area(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                 ]));
             }
         }
+        if hidden > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  [... {hidden} more lines not shown]"),
+                Style::default().fg(DIM_GREEN),
+            )));
+        }
     }
 
+    // Hand ratatui only the visible window: no u16 scroll offset to overflow, and no work
+    // for lines that are off screen.
     let total_lines = lines.len();
     let max_scroll = total_lines.saturating_sub(inner_height);
     let clamped_from_bottom = app.scroll_from_bottom.min(max_scroll);
-    let scroll_top = max_scroll.saturating_sub(clamped_from_bottom) as u16;
+    let scroll_top = max_scroll.saturating_sub(clamped_from_bottom);
+    let visible: Vec<Line<'_>> = lines
+        .into_iter()
+        .skip(scroll_top)
+        .take(inner_height.max(1))
+        .collect();
 
     let chaff_label = if app.chaff_interval_ms == 0 {
         "OFF".to_string()
@@ -257,7 +275,7 @@ fn render_chat_area(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
         )
     };
 
-    let chat = Paragraph::new(lines).scroll((scroll_top, 0)).block(
+    let chat = Paragraph::new(visible).block(
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(DIM_GREEN))
@@ -327,18 +345,62 @@ fn render_decoy_htop(frame: &mut Frame<'_>, app: &AppState) {
     );
 
     let tick = app.decoy_tick;
-    let c0 = 6.0 + ((tick * 7) % 15) as f32 * 0.4;
-    let c1 = 3.2 + ((tick * 5) % 11) as f32 * 0.3;
-    let c2 = 8.4 + ((tick * 3) % 17) as f32 * 0.5;
-    let c3 = 2.1 + ((tick * 11) % 9) as f32 * 0.3;
-    let up_mins = 14 + (tick / 60);
-    let apt_cpu = 1.4 + ((tick * 3) % 9) as f32 * 0.3;
-    let https_cpu = 0.8 + ((tick * 7) % 7) as f32 * 0.2;
+    let seed = app.decoy_seed;
+    let jitter =
+        |salt: u64, modulo: u64| (seed.rotate_left(salt as u32) ^ tick.wrapping_mul(salt)) % modulo;
+    let c0 = 2.0 + jitter(7, 40) as f32 * 0.3;
+    let c1 = 1.5 + jitter(13, 30) as f32 * 0.3;
+    let c2 = 3.0 + jitter(29, 50) as f32 * 0.3;
+    let c3 = 1.0 + jitter(41, 25) as f32 * 0.3;
+    let top_cpu = 0.3 + jitter(53, 30) as f32 * 0.1;
+
+    // Uptime ticks like the real thing: a random start between 1 hour and 3 days.
+    let uptime = 3_600 + seed % (3 * 86_400) + tick;
+    let (days, hms) = (uptime / 86_400, uptime % 86_400);
+    let uptime_text = if days > 0 {
+        format!(
+            "Uptime: {days} day{}, {:02}:{:02}:{:02}",
+            if days == 1 { "" } else { "s" },
+            hms / 3600,
+            (hms / 60) % 60,
+            hms % 60
+        )
+    } else {
+        format!(
+            "Uptime: {:02}:{:02}:{:02}",
+            hms / 3600,
+            (hms / 60) % 60,
+            hms % 60
+        )
+    };
+    let tasks = 90 + seed % 120;
+    let load = |salt: u64| (jitter(salt, 90) as f32) / 100.0;
+
+    let user = decoy_user();
+    let shell = std::env::var("SHELL")
+        .ok()
+        .and_then(|s| s.rsplit('/').next().map(str::to_string))
+        .filter(|s| !s.is_empty() && s.len() < 16 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "bash".to_string());
+    let base_pid = 900 + (seed % 4000);
 
     let mut lines: Vec<Line<'static>> = vec![
-        meter_line("  1", c0, "Tasks: 142, 318 thr; 2 running"),
-        meter_line("  2", c1, "Load average: 0.42 0.38 0.31"),
-        meter_line("  3", c2, &format!("Uptime: 02:{up_mins:02}:19")),
+        meter_line(
+            "  1",
+            c0,
+            &format!("Tasks: {tasks}, {} thr; 1 running", tasks * 2 + seed % 50),
+        ),
+        meter_line(
+            "  2",
+            c1,
+            &format!(
+                "Load average: {:.2} {:.2} {:.2}",
+                load(3),
+                load(5),
+                load(11)
+            ),
+        ),
+        meter_line("  3", c2, &uptime_text),
         meter_line("  4", c3, ""),
         Line::from(vec![
             Span::styled(
@@ -354,7 +416,10 @@ fn render_decoy_htop(frame: &mut Frame<'_>, app: &AppState) {
                 "                     ",
                 Style::default().fg(Color::DarkGray),
             ),
-            Span::styled("3.14G/15.6G]", Style::default().fg(Color::Gray)),
+            Span::styled(
+                format!("{:.2}G/15.6G]", 2.0 + (seed % 300) as f32 / 100.0),
+                Style::default().fg(Color::Gray),
+            ),
         ]),
         Line::from(vec![
             Span::styled(
@@ -374,7 +439,7 @@ fn render_decoy_htop(frame: &mut Frame<'_>, app: &AppState) {
         Line::from(Span::styled(
             format!(
                 "{:<width$}",
-                "  PID USER      PRI  NI  VIRT   RES   SHR S CPU% MEM%   TIME+  Command",
+                "    PID USER       PRI  NI  VIRT   RES   SHR S  CPU% MEM%   TIME+  Command",
                 width = area.width as usize
             ),
             Style::default()
@@ -384,19 +449,28 @@ fn render_decoy_htop(frame: &mut Frame<'_>, app: &AppState) {
         )),
     ];
 
+    let secs = |base: u64| {
+        let t = base + tick / 7;
+        format!(
+            "{}:{:02}.{:02}",
+            t / 60,
+            t % 60,
+            (seed.wrapping_add(base)) % 100
+        )
+    };
     let procs = [
-        format!(" 1482 root       20   0  184M 18.2M 11.4M S {apt_cpu:>4.1}  0.1  0:04.18 apt-get update"),
-        format!(" 1489 _apt       20   0  112M 12.6M  9.8M S {https_cpu:>4.1}  0.1  0:01.92 /usr/lib/apt/methods/https"),
-        "  612 root       20   0  264M 14.1M 10.2M S  0.4  0.1  0:08.53 NetworkManager --no-daemon".to_string(),
-        "  421 messageb+  20   0 12.4M  5.8M  4.1M S  0.2  0.0  0:03.11 /usr/bin/dbus-daemon --system".to_string(),
-        "  308 root       20   0  168M 14.9M 11.7M S  0.1  0.1  0:05.44 /lib/systemd/systemd-journald".to_string(),
-        "    1 root       20   0  171M 13.0M  8.9M S  0.0  0.1  0:02.77 /sbin/init splash".to_string(),
-        " 1104 kali       20   0 24.8M  8.2M  5.4M S  0.0  0.1  0:00.64 /usr/bin/zsh".to_string(),
-        " 1510 kali       20   0 19.2M  6.4M  4.3M R  0.7  0.0  0:00.29 htop".to_string(),
+        format!("{:>7} {user:<9}  20   0 19.2M  6.4M  4.3M R {top_cpu:>5.1}  0.0  {} htop", base_pid + 211, secs(0)),
+        format!("{:>7} {user:<9}  20   0 24.8M  8.2M  5.4M S   0.0  0.1  {} -{shell}", base_pid, secs(2)),
+        format!("    612 root       20   0  264M 14.1M 10.2M S   0.1  0.1  {} NetworkManager --no-daemon", secs(31)),
+        format!("    421 messagebu  20   0 12.4M  5.8M  4.1M S   0.0  0.0  {} /usr/bin/dbus-daemon --system", secs(11)),
+        format!("    308 root       20   0  168M 14.9M 11.7M S   0.0  0.1  {} /lib/systemd/systemd-journald", secs(24)),
+        format!("    530 root       20   0 17.9M  7.6M  6.6M S   0.0  0.0  {} /lib/systemd/systemd-logind", secs(3)),
+        format!("      1 root       20   0  171M 13.0M  8.9M S   0.0  0.1  {} /sbin/init splash", secs(9)),
     ];
+    let selected = app.decoy_selected.min(procs.len() - 1);
 
     for (idx, row) in procs.iter().enumerate() {
-        let style = if idx == 7 {
+        let style = if idx == selected {
             Style::default().bg(Color::Cyan).fg(Color::Black)
         } else {
             Style::default().fg(Color::White)
@@ -429,6 +503,37 @@ fn render_decoy_htop(frame: &mut Frame<'_>, app: &AppState) {
         ),
     ]);
     frame.render_widget(Paragraph::new(footer), chunks[1]);
+}
+
+/// The local user name as htop would show it (at most 9 characters, `+` if truncated).
+fn decoy_user() -> String {
+    let name = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .or_else(linux_uid_name)
+        .unwrap_or_else(|| "user".to_string());
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+    match name.chars().count() {
+        0 => "user".to_string(),
+        n if n > 9 => format!("{}+", name.chars().take(8).collect::<String>()),
+        _ => name,
+    }
+}
+
+/// On Linux, falls back to the real UID when no user variable is set (`root` for UID 0).
+fn linux_uid_name() -> Option<String> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let uid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .to_string();
+    Some(if uid == "0" { "root".to_string() } else { uid })
 }
 
 fn meter_line(core_label: &str, pct: f32, right_note: &str) -> Line<'static> {
