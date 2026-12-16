@@ -16,6 +16,10 @@ use tokio::time::timeout;
 use tokio_socks::tcp::Socks5Stream;
 use zeroize::{Zeroize, Zeroizing};
 
+/// Streams one Tor circuit may open to the room's onion service. Tor closes a circuit that
+/// exceeds it (`MaxStreamsCloseCircuit`), so a single client cannot flood the host.
+const MAX_STREAMS_PER_CIRCUIT: u32 = 8;
+
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 const SOCKS_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -114,7 +118,7 @@ impl TorHiddenService {
 
         // 3. Spin up ephemeral v3 onion service (private key discarded by Tor, never persisted).
         let add_cmd = format!(
-            "ADD_ONION NEW:ED25519-V3 Flags=DiscardPK Port={virtual_port},127.0.0.1:{local_listener_port}\r\n"
+            "ADD_ONION NEW:ED25519-V3 Flags=DiscardPK,MaxStreamsCloseCircuit MaxStreams={MAX_STREAMS_PER_CIRCUIT} Port={virtual_port},127.0.0.1:{local_listener_port}\r\n"
         );
         send_control_cmd(&mut reader, &add_cmd).await?;
         let add_reply = read_control_reply(&mut reader).await?;
@@ -415,7 +419,9 @@ mod tests {
             line.clear();
             reader.read_line(&mut line).await.unwrap();
             assert!(line
-                .starts_with("ADD_ONION NEW:ED25519-V3 Flags=DiscardPK Port=9735,127.0.0.1:42000"));
+                .starts_with(
+                    "ADD_ONION NEW:ED25519-V3 Flags=DiscardPK,MaxStreamsCloseCircuit MaxStreams=8 Port=9735,127.0.0.1:42000"
+                ));
             let reply = format!("250-ServiceID={MOCK_ID}\r\n250 OK\r\n");
             reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
 

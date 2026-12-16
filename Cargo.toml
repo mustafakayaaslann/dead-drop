@@ -1,6 +1,6 @@
 [package]
 name = "dead-drop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Privacy-focused, identity-less, RAM-only E2EE dead-drop TUI chat routed strictly over Tor"
 license = "MIT"

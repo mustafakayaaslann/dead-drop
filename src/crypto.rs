@@ -16,7 +16,6 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use x25519_dalek::{EphemeralSecret, PublicKey};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -404,12 +403,28 @@ impl Drop for ReplayWindow {
     }
 }
 
-/// Room-level AEAD cipher derived via HKDF-SHA256, used to authenticate the bootstrap
+/// Which bootstrap key seals a handshake frame. Each direction and purpose has its own key, so
+/// a frame can never be reflected back to its sender or reinterpreted as another frame type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapKey {
+    /// Host -> client frames. Derived from the room secret only.
+    HostToClient,
+    /// Client -> host proof of room membership. Derived from the room secret only.
+    ClientRoom,
+    /// Client -> host proof of the passphrase. Derived from the room secret and passphrase.
+    ///
+    /// Only the client ever seals under this key, and the host answers a wrong guess by closing
+    /// the connection, so nothing an attacker receives can be used to test passphrase guesses
+    /// offline: each guess costs one connection.
+    ClientPassphrase,
+}
+
+/// Room-level AEAD keys derived via HKDF-SHA256, used to authenticate the bootstrap
 /// handshake and retain room context for per-connection X25519 PFS key derivation.
 pub struct RoomCipher {
-    cipher: ChaCha20Poly1305,
-    instance_id: [u8; 4],
-    counter: AtomicU32,
+    host_to_client: ChaCha20Poly1305,
+    client_room: ChaCha20Poly1305,
+    client_passphrase: ChaCha20Poly1305,
     has_passphrase: bool,
     replay_window: Mutex<ReplayWindow>,
     room_secret: RoomSecret,
@@ -417,8 +432,28 @@ pub struct RoomCipher {
     passphrase: Option<Zeroizing<String>>,
 }
 
+/// Appends the optional passphrase to `ikm` with an unambiguous length-prefixed encoding.
+fn push_passphrase_block(ikm: &mut Vec<u8>, passphrase: Option<&str>) {
+    match passphrase {
+        Some(pass) => {
+            ikm.push(0x01);
+            let pass_bytes = pass.as_bytes();
+            ikm.extend_from_slice(&(pass_bytes.len() as u32).to_be_bytes());
+            ikm.extend_from_slice(pass_bytes);
+        }
+        None => ikm.push(0x00),
+    }
+}
+
+fn expand_aead(hk: &Hkdf<Sha256>, info: &[u8]) -> Result<ChaCha20Poly1305, CryptoError> {
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    hk.expand(info, &mut *key)
+        .map_err(|_| CryptoError::KeyDerivationFailed)?;
+    Ok(ChaCha20Poly1305::new((&*key).into()))
+}
+
 impl RoomCipher {
-    /// Derives a room-bound AEAD cipher from the 256-bit `RoomSecret`,
+    /// Derives the room-bound bootstrap keys from the 256-bit `RoomSecret`,
     /// canonical `.onion` host, and optional verbal passphrase.
     pub fn derive(
         secret: &RoomSecret,
@@ -428,40 +463,30 @@ impl RoomCipher {
         let canonical = canonical_onion(onion_host);
 
         let mut salt_hasher = Sha256::new();
-        salt_hasher.update(b"dead-drop-salt-v1:");
+        salt_hasher.update(b"dead-drop-salt-v2:");
         salt_hasher.update(canonical.as_bytes());
         let salt = salt_hasher.finalize();
 
         let normalized_pass = passphrase.filter(|p| !p.is_empty());
         let has_passphrase = normalized_pass.is_some();
 
-        let mut ikm = Zeroizing::new(Vec::with_capacity(
+        let room_hk = Hkdf::<Sha256>::new(Some(salt.as_slice()), secret.as_bytes());
+        let host_to_client = expand_aead(&room_hk, b"dead-drop/bootstrap/host-to-client/v2")?;
+        let client_room = expand_aead(&room_hk, b"dead-drop/bootstrap/client-room-proof/v2")?;
+
+        let mut pass_ikm = Zeroizing::new(Vec::with_capacity(
             KEY_LEN + 5 + normalized_pass.map_or(0, str::len),
         ));
-        ikm.extend_from_slice(secret.as_bytes());
-        if let Some(pass) = normalized_pass {
-            ikm.push(0x01);
-            let pass_bytes = pass.as_bytes();
-            ikm.extend_from_slice(&(pass_bytes.len() as u32).to_be_bytes());
-            ikm.extend_from_slice(pass_bytes);
-        } else {
-            ikm.push(0x00);
-        }
-
-        let hk = Hkdf::<Sha256>::new(Some(salt.as_slice()), &ikm);
-        let mut derived_key = Zeroizing::new([0u8; KEY_LEN]);
-        hk.expand(b"dead-drop/chacha20poly1305/aead-key/v1", &mut *derived_key)
-            .map_err(|_| CryptoError::KeyDerivationFailed)?;
-
-        let cipher = ChaCha20Poly1305::new((&*derived_key).into());
-
-        let mut instance_id = [0u8; 4];
-        OsRng.fill_bytes(&mut instance_id);
+        pass_ikm.extend_from_slice(secret.as_bytes());
+        push_passphrase_block(&mut pass_ikm, normalized_pass);
+        let pass_hk = Hkdf::<Sha256>::new(Some(salt.as_slice()), &pass_ikm);
+        let client_passphrase =
+            expand_aead(&pass_hk, b"dead-drop/bootstrap/client-passphrase-proof/v2")?;
 
         Ok(Self {
-            cipher,
-            instance_id,
-            counter: AtomicU32::new(0),
+            host_to_client,
+            client_room,
+            client_passphrase,
             has_passphrase,
             replay_window: Mutex::new(ReplayWindow::new()),
             room_secret: secret.clone(),
@@ -475,22 +500,28 @@ impl RoomCipher {
         self.has_passphrase
     }
 
-    /// Encrypts `plaintext` with `aad` using a fresh unique 96-bit nonce.
-    /// Output format: `[12-byte nonce || ciphertext || 16-byte Poly1305 tag]`.
-    pub fn encrypt(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        let mut rand_mid = [0u8; 4];
-        OsRng.fill_bytes(&mut rand_mid);
-        let seq = self.counter.fetch_add(1, Ordering::Relaxed);
+    fn aead(&self, key: BootstrapKey) -> &ChaCha20Poly1305 {
+        match key {
+            BootstrapKey::HostToClient => &self.host_to_client,
+            BootstrapKey::ClientRoom => &self.client_room,
+            BootstrapKey::ClientPassphrase => &self.client_passphrase,
+        }
+    }
 
+    /// Encrypts `plaintext` with `aad` under `key` using a fresh random 96-bit nonce.
+    /// Output format: `[12-byte nonce || ciphertext || 16-byte Poly1305 tag]`.
+    pub fn encrypt(
+        &self,
+        key: BootstrapKey,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
         let mut nonce_bytes = [0u8; NONCE_LEN];
-        nonce_bytes[0..4].copy_from_slice(&self.instance_id);
-        nonce_bytes[4..8].copy_from_slice(&rand_mid);
-        nonce_bytes[8..12].copy_from_slice(&seq.to_be_bytes());
-        rand_mid.zeroize();
+        OsRng.fill_bytes(&mut nonce_bytes);
 
         let nonce = Nonce::from_slice(&nonce_bytes);
         let ciphertext = self
-            .cipher
+            .aead(key)
             .encrypt(
                 nonce,
                 Payload {
@@ -507,8 +538,13 @@ impl RoomCipher {
         Ok(out)
     }
 
-    /// Authenticates and decrypts `[12-byte nonce || ciphertext || tag]`.
-    pub fn decrypt(&self, aad: &[u8], frame: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    /// Authenticates and decrypts `[12-byte nonce || ciphertext || tag]` under `key`.
+    pub fn decrypt(
+        &self,
+        key: BootstrapKey,
+        aad: &[u8],
+        frame: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         if frame.len() < NONCE_LEN + TAG_LEN {
             return Err(CryptoError::FrameTooShort);
         }
@@ -530,7 +566,7 @@ impl RoomCipher {
 
         let nonce = Nonce::from_slice(&nonce_bytes);
         let plaintext = self
-            .cipher
+            .aead(key)
             .decrypt(
                 nonce,
                 Payload {
@@ -556,8 +592,6 @@ impl RoomCipher {
 
 impl Drop for RoomCipher {
     fn drop(&mut self) {
-        self.instance_id.zeroize();
-        self.counter.store(0, Ordering::SeqCst);
         self.canonical_onion.zeroize();
         self.room_secret.zeroize();
         if let Some(mut psk) = self.passphrase.take() {
@@ -854,18 +888,6 @@ pub fn unpad_frame(padded: &[u8]) -> Result<UnpaddedFrame, CryptoError> {
     }
 }
 
-/// Computes the 32-byte challenge response tag inside the encrypted handshake (v1 compat).
-#[cfg(test)]
-pub fn compute_challenge_tag(challenge: &[u8; 32]) -> [u8; 32] {
-    let mut buf = Zeroizing::new(Vec::with_capacity(18 + 32));
-    buf.extend_from_slice(b"dead-drop-auth-v1:");
-    buf.extend_from_slice(challenge);
-    let digest = Sha256::digest(&*buf);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
-}
-
 /// Computes the 32-byte challenge response tag binding the challenge and both ephemeral X25519 keys.
 pub fn compute_handshake_auth_tag(
     challenge: &[u8; 32],
@@ -873,7 +895,7 @@ pub fn compute_handshake_auth_tag(
     client_pub: &[u8; KEY_LEN],
 ) -> [u8; 32] {
     let mut buf = Zeroizing::new(Vec::with_capacity(18 + 32 * 3));
-    buf.extend_from_slice(b"dead-drop-auth-v2:");
+    buf.extend_from_slice(b"dead-drop-auth-v3:");
     buf.extend_from_slice(challenge);
     buf.extend_from_slice(host_pub);
     buf.extend_from_slice(client_pub);
@@ -881,6 +903,30 @@ pub fn compute_handshake_auth_tag(
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+/// Computes the 32-byte tag that proves knowledge of the passphrase for this handshake. It is
+/// sealed under `BootstrapKey::ClientPassphrase`, so only a client holding the right passphrase
+/// can produce a frame the host accepts.
+pub fn compute_passphrase_proof_tag(
+    challenge: &[u8; 32],
+    host_pub: &[u8; KEY_LEN],
+    client_pub: &[u8; KEY_LEN],
+) -> [u8; 32] {
+    let mut buf = Zeroizing::new(Vec::with_capacity(24 + 32 * 3));
+    buf.extend_from_slice(b"dead-drop-pass-proof-v2:");
+    buf.extend_from_slice(challenge);
+    buf.extend_from_slice(host_pub);
+    buf.extend_from_slice(client_pub);
+    let digest = Sha256::digest(&*buf);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Compares two 32-byte tags without an early exit.
+pub fn tags_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]
@@ -898,8 +944,12 @@ mod tests {
         let c2 = RoomCipher::derive(&secret, &TEST_ONION.to_uppercase(), Some("")).unwrap();
 
         let aad = b"frame-len-42";
-        let frame = c1.encrypt(aad, b"meet at 0300").unwrap();
-        let plain = c2.decrypt(aad, &frame).unwrap();
+        let frame = c1
+            .encrypt(BootstrapKey::ClientPassphrase, aad, b"meet at 0300")
+            .unwrap();
+        let plain = c2
+            .decrypt(BootstrapKey::ClientPassphrase, aad, &frame)
+            .unwrap();
         assert_eq!(&*plain, b"meet at 0300");
         assert!(!c1.has_passphrase());
     }
@@ -911,26 +961,86 @@ mod tests {
         let wrong_pass = RoomCipher::derive(&secret, TEST_ONION, Some("wrong-fox")).unwrap();
         let no_pass = RoomCipher::derive(&secret, TEST_ONION, None).unwrap();
         let wrong_onion = RoomCipher::derive(&secret, OTHER_ONION, Some("amber-fox")).unwrap();
-
         assert!(host.has_passphrase());
-        let ct = host.encrypt(b"aad", b"payload").unwrap();
 
+        // Passphrase proofs only open with the same passphrase and onion.
+        let ct = wrong_pass
+            .encrypt(BootstrapKey::ClientPassphrase, b"aad", b"payload")
+            .unwrap();
         assert_eq!(
-            wrong_pass.decrypt(b"aad", &ct).unwrap_err(),
+            host.decrypt(BootstrapKey::ClientPassphrase, b"aad", &ct)
+                .unwrap_err(),
             CryptoError::DecryptionFailed
         );
+        let ct = no_pass
+            .encrypt(BootstrapKey::ClientPassphrase, b"aad", b"payload")
+            .unwrap();
         assert_eq!(
-            no_pass.decrypt(b"aad", &ct).unwrap_err(),
+            host.decrypt(BootstrapKey::ClientPassphrase, b"aad", &ct)
+                .unwrap_err(),
             CryptoError::DecryptionFailed
         );
+        let ct = wrong_onion
+            .encrypt(BootstrapKey::ClientRoom, b"aad", b"payload")
+            .unwrap();
         assert_eq!(
-            wrong_onion.decrypt(b"aad", &ct).unwrap_err(),
+            host.decrypt(BootstrapKey::ClientRoom, b"aad", &ct)
+                .unwrap_err(),
             CryptoError::DecryptionFailed
         );
+        let ct = host
+            .encrypt(BootstrapKey::ClientPassphrase, b"aad", b"payload")
+            .unwrap();
         assert_eq!(
-            host.decrypt(b"tampered-aad", &ct).unwrap_err(),
+            host.decrypt(BootstrapKey::ClientPassphrase, b"tampered-aad", &ct)
+                .unwrap_err(),
             CryptoError::DecryptionFailed
         );
+    }
+
+    /// Frames the host sends must not depend on the passphrase: otherwise anyone holding the
+    /// Room Key could record one and test passphrase guesses offline.
+    #[test]
+    fn host_frames_are_independent_of_passphrase() {
+        let secret = RoomSecret::generate();
+        let host = RoomCipher::derive(&secret, TEST_ONION, Some("amber-fox")).unwrap();
+        let guesser = RoomCipher::derive(&secret, TEST_ONION, Some("any-guess")).unwrap();
+
+        let ct = host
+            .encrypt(BootstrapKey::HostToClient, b"aad", b"challenge")
+            .unwrap();
+        // Every guess opens it equally, so it carries no information about the passphrase.
+        assert_eq!(
+            &*guesser
+                .decrypt(BootstrapKey::HostToClient, b"aad", &ct)
+                .unwrap(),
+            b"challenge"
+        );
+    }
+
+    #[test]
+    fn bootstrap_keys_are_separated_by_direction_and_purpose() {
+        let secret = RoomSecret::generate();
+        let a = RoomCipher::derive(&secret, TEST_ONION, None).unwrap();
+        let keys = [
+            BootstrapKey::HostToClient,
+            BootstrapKey::ClientRoom,
+            BootstrapKey::ClientPassphrase,
+        ];
+        for seal in keys {
+            let ct = a.encrypt(seal, b"aad", b"frame").unwrap();
+            for open in keys {
+                // Fresh receiver each time: a successful open records the nonce for replay
+                // protection, which would mask the result of the next attempt.
+                let b = RoomCipher::derive(&secret, TEST_ONION, None).unwrap();
+                let res = b.decrypt(open, b"aad", &ct);
+                if seal == open {
+                    assert!(res.is_ok(), "{seal:?} should open under itself");
+                } else {
+                    assert_eq!(res.unwrap_err(), CryptoError::DecryptionFailed);
+                }
+            }
+        }
     }
 
     #[test]
@@ -939,11 +1049,17 @@ mod tests {
         let sender = RoomCipher::derive(&secret, TEST_ONION, None).unwrap();
         let receiver = RoomCipher::derive(&secret, TEST_ONION, None).unwrap();
 
-        let ct = sender.encrypt(b"aad", b"once").unwrap();
-        let ok = receiver.decrypt(b"aad", &ct).unwrap();
+        let ct = sender
+            .encrypt(BootstrapKey::HostToClient, b"aad", b"once")
+            .unwrap();
+        let ok = receiver
+            .decrypt(BootstrapKey::HostToClient, b"aad", &ct)
+            .unwrap();
         assert_eq!(&*ok, b"once");
 
-        let replay = receiver.decrypt(b"aad", &ct).unwrap_err();
+        let replay = receiver
+            .decrypt(BootstrapKey::HostToClient, b"aad", &ct)
+            .unwrap_err();
         assert_eq!(replay, CryptoError::ReplayDetected);
     }
 
@@ -954,8 +1070,11 @@ mod tests {
         secret.zeroize();
         assert_eq!(secret.as_bytes(), &[0u8; KEY_LEN]);
 
-        let tag = compute_challenge_tag(&[0x11; 32]);
-        assert_ne!(tag, [0u8; 32]);
+        let auth = compute_handshake_auth_tag(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
+        let pass = compute_passphrase_proof_tag(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
+        assert_ne!(auth, pass);
+        assert!(tags_equal(&auth, &auth));
+        assert!(!tags_equal(&auth, &pass));
     }
 
     #[test]

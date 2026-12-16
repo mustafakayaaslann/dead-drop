@@ -130,19 +130,23 @@ fn render_status_bar(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     frame.render_widget(bar, area);
 }
 
+/// Builds chat lines that borrow message bodies, Room Keys and QR rows straight from `app`
+/// instead of copying them: copies made here on every frame would sit in freed heap memory
+/// without ever being zeroized.
 fn render_chat_area(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     let inner_width = area.width.saturating_sub(2) as usize;
     let inner_height = area.height.saturating_sub(2) as usize;
     let now = Instant::now();
 
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(app.chat_entries.len());
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(app.chat_entries.len());
 
     for entry in &app.chat_entries {
         if entry.kind == EntryKind::QrLine {
-            lines.push(Line::from(Span::styled(
-                format!("  {}", entry.body),
-                Style::default().fg(PHOSPHOR_GREEN).bg(BG_BLACK),
-            )));
+            let qr_style = Style::default().fg(PHOSPHOR_GREEN).bg(BG_BLACK);
+            lines.push(Line::from(vec![
+                Span::styled("  ", qr_style),
+                Span::styled(entry.body.as_str(), qr_style),
+            ]));
             continue;
         }
 
@@ -153,7 +157,7 @@ fn render_chat_area(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
                     Style::default().fg(AMBER_LOCK).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    entry.body.clone(),
+                    entry.body.as_str(),
                     Style::default()
                         .fg(BRIGHT_MINT)
                         .add_modifier(Modifier::BOLD),
@@ -269,14 +273,14 @@ fn render_input_box(frame: &mut Frame<'_>, app: &AppState, area: Rect) {
     let prompt_len = 2usize;
     let usable_width = inner_width.saturating_sub(prompt_len).max(1);
 
-    let input_chars: Vec<char> = app.input.chars().collect();
-    let cursor = app.cursor_char_idx.min(input_chars.len());
+    // Slice the visible window out of the input buffer instead of copying it: the input can
+    // hold a passphrase (`/passphrase ...`) or a Room Key (`/join ...`).
+    let input: &str = &app.input;
+    let char_count = input.chars().count();
+    let cursor = app.cursor_char_idx.min(char_count);
     let h_scroll = cursor.saturating_sub(usable_width.saturating_sub(1));
-    let visible: String = input_chars
-        .iter()
-        .skip(h_scroll)
-        .take(usable_width)
-        .collect();
+    let byte_at = |n: usize| input.char_indices().nth(n).map_or(input.len(), |(b, _)| b);
+    let visible: &str = &input[byte_at(h_scroll)..byte_at(h_scroll + usable_width)];
 
     let line = Line::from(vec![
         Span::styled(
@@ -448,32 +452,48 @@ fn meter_line(core_label: &str, pct: f32, right_note: &str) -> Line<'static> {
     ])
 }
 
-fn wrap_text(text: &str, first_width: usize, next_width: usize) -> Vec<String> {
+/// Splits `text` into display lines (on `\n` and every `width` chars) as slices of `text`,
+/// so no copy of the message body is made.
+fn wrap_text(text: &str, first_width: usize, next_width: usize) -> Vec<&str> {
     if text.is_empty() {
-        return vec![String::new()];
+        return vec![""];
     }
     let mut out = Vec::new();
-    let mut current = String::new();
+    let mut start = 0usize;
     let mut cur_chars = 0usize;
     let mut limit = first_width.max(1);
 
-    for ch in text.chars() {
+    for (idx, ch) in text.char_indices() {
         if ch == '\n' {
-            out.push(std::mem::take(&mut current));
+            out.push(&text[start..idx]);
+            start = idx + ch.len_utf8();
             cur_chars = 0;
             limit = next_width.max(1);
             continue;
         }
         if cur_chars >= limit {
-            out.push(std::mem::take(&mut current));
+            out.push(&text[start..idx]);
+            start = idx;
             cur_chars = 0;
             limit = next_width.max(1);
         }
-        current.push(ch);
         cur_chars += 1;
     }
-    if !current.is_empty() || out.is_empty() {
-        out.push(current);
+    if start < text.len() || out.is_empty() {
+        out.push(&text[start..]);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_text;
+
+    #[test]
+    fn wrap_text_slices_on_newlines_and_width() {
+        assert_eq!(wrap_text("", 5, 5), vec![""]);
+        assert_eq!(wrap_text("abcdefgh", 3, 4), vec!["abc", "defg", "h"]);
+        assert_eq!(wrap_text("ab\ncd\n", 10, 10), vec!["ab", "cd"]);
+        assert_eq!(wrap_text("çğüş\nö", 2, 2), vec!["çğ", "üş", "ö"]);
+    }
 }

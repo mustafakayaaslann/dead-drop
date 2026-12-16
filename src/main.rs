@@ -41,6 +41,8 @@ struct Cli {
     join_file: Option<PathBuf>,
 
     /// Immediately join an ephemeral room from a Base58 Room Key bundle.
+    /// WARNING: command-line arguments are visible to other local users (ps, /proc) and land in
+    /// shell history. Prefer --join-file, or /join inside the app.
     #[arg(long, value_name = "BASE58_TOKEN", conflicts_with = "join_file")]
     join: Option<String>,
 
@@ -77,6 +79,7 @@ struct Cli {
     socks_addr: SocketAddr,
 
     /// Optional Tor ControlPort password (if CookieAuthentication is not used).
+    /// WARNING: visible to other local users via ps and /proc; prefer cookie authentication.
     #[arg(long, value_name = "PASSWORD")]
     tor_password: Option<String>,
 
@@ -94,7 +97,7 @@ async fn main() {
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
 
     // Enforce zero-IP-leakage invariants before touching any terminal or network state.
     ensure_loopback(cli.control_addr, "Tor ControlPort")?;
@@ -112,13 +115,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         cli.passphrase.filter(|p| !p.is_empty()).map(Zeroizing::new)
     };
 
-    let tor_password = cli.tor_password.map(Zeroizing::new);
+    let tor_password = cli.tor_password.take().map(Zeroizing::new);
 
     // Pre-decode CLI join targets before entering raw terminal mode so errors print cleanly.
     let initial_join_token = if let Some(path) = &cli.join_file {
         Some(RoomToken::load_from_file(path)?)
-    } else if let Some(tok_str) = &cli.join {
-        Some(RoomToken::decode_base58(tok_str)?)
+    } else if let Some(tok_str) = cli.join.take() {
+        // Move the Room Key out of the parsed arguments and wipe our copy once decoded, so it
+        // does not survive in RAM for the whole session (e.g. through Decoy Mode).
+        let tok_str = Zeroizing::new(tok_str);
+        Some(RoomToken::decode_base58(&tok_str)?)
     } else {
         None
     };
@@ -252,6 +258,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn handle_key_press(app: &mut AppState, code: KeyCode, modifiers: KeyModifiers) {
+    // Any key press shows the user is at the keyboard: this, and only this, resets the
+    // Dead Man's Switch.
+    app.note_local_activity();
     match code {
         KeyCode::Enter => app.submit_input().await,
         KeyCode::Backspace => app.backspace(),

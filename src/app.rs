@@ -1,7 +1,10 @@
 //! In-RAM TUI application state, OpSec timers (TTL & Dead Man's Switch),
 //! slash command dispatcher, Decoy Mode (`Ctrl+B`), and `Ctrl+Q` Panic Wipe.
 
-use crate::room::{start_client_room, start_host_room, RoomCommand, RoomEvent, MAX_CHAT_BYTES};
+use crate::room::{
+    sanitize_display_text, start_client_room, start_host_room, RoomCommand, RoomEvent,
+    MAX_CHAT_BYTES,
+};
 use crate::token::{set_system_clipboard, wipe_system_clipboard, RoomToken};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -206,7 +209,8 @@ impl AppState {
             }
         }
         let expires_at = if self.ttl_secs > 0 && kind.is_ephemeral_secret() {
-            Some(now + Duration::from_secs(self.ttl_secs))
+            // checked_add: a huge TTL must not overflow `Instant` and panic.
+            now.checked_add(Duration::from_secs(self.ttl_secs))
         } else {
             None
         };
@@ -371,13 +375,17 @@ impl AppState {
                 self.peer_sas = peers;
             }
             RoomEvent::Chat { sender, text } => {
-                self.last_real_activity = Instant::now();
+                // Incoming messages deliberately do NOT reset the Dead Man's Switch: other
+                // participants chatting must not keep an unattended session alive.
                 let kind = if sender == self.alias {
                     EntryKind::ChatOwn
                 } else {
                     EntryKind::ChatPeer
                 };
-                self.push_entry(kind, sender, text.as_str());
+                // Last line of defence before the terminal: strip escapes and control chars.
+                let safe_sender = sanitize_display_text(&sender);
+                let safe_text = Zeroizing::new(sanitize_display_text(&text));
+                self.push_entry(kind, safe_sender, safe_text.as_str());
             }
             RoomEvent::RoomState {
                 locked,
@@ -428,6 +436,12 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Records that the local user is present (any key press). Only this resets the
+    /// Dead Man's Switch.
+    pub fn note_local_activity(&mut self) {
+        self.last_real_activity = Instant::now();
     }
 
     /// Expires TTL-elapsed messages (zeroizing their RAM) and enforces the Dead Man's Switch.
@@ -681,9 +695,10 @@ impl AppState {
                                 if secs == 0 {
                                     entry.expires_at = None;
                                 } else {
-                                    let cap = now + Duration::from_secs(secs);
-                                    entry.expires_at =
-                                        Some(entry.expires_at.map_or(cap, |cur| cur.min(cap)));
+                                    if let Some(cap) = now.checked_add(Duration::from_secs(secs)) {
+                                        entry.expires_at =
+                                            Some(entry.expires_at.map_or(cap, |cur| cur.min(cap)));
+                                    }
                                 }
                             }
                         }
@@ -1135,6 +1150,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn huge_ttl_does_not_panic() {
+        let mut app = test_app();
+        app.input = format!("/ttl {}", u64::MAX);
+        app.cursor_char_idx = app.input.chars().count();
+        app.submit_input().await;
+        assert_eq!(app.ttl_secs, u64::MAX);
+        // Previously `Instant + Duration` overflowed and panicked here.
+        app.push_entry(EntryKind::ChatPeer, "anon-2", "still alive");
+        assert!(app
+            .chat_entries
+            .iter()
+            .any(|e| e.kind == EntryKind::ChatPeer && e.body == "still alive"));
+    }
+
+    #[tokio::test]
+    async fn incoming_chat_is_sanitized_before_display() {
+        let mut app = test_app();
+        app.handle_room_event(RoomEvent::Chat {
+            sender: "anon-\x1b[31m2".into(),
+            text: Zeroizing::new("ok\x1b]0;x\x07\rfake".into()),
+        });
+        let entry = app.chat_entries.back().unwrap();
+        assert_eq!(entry.author, "anon-[31m2");
+        assert_eq!(entry.body, "ok]0;xfake");
+    }
+
+    #[tokio::test]
     async fn clear_and_panic_wipe_zeroize_buffers_and_secrets() {
         let mut app = test_app();
         let tok = RoomToken::new(
@@ -1222,11 +1264,13 @@ mod tests {
             0
         );
 
-        // Receiving a real chat resets the Dead Man's Switch
+        // Incoming chat does NOT reset the Dead Man's Switch; local input does.
         app.handle_room_event(RoomEvent::Chat {
             sender: "anon-2".into(),
             text: Zeroizing::new("ping".into()),
         });
+        assert_eq!(app.last_real_activity, base);
+        app.note_local_activity();
         let refreshed = app.last_real_activity;
         assert!(!app.check_timers(refreshed + Duration::from_secs(10)).await);
         assert!(!app.should_quit);

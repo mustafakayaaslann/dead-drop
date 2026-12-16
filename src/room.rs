@@ -3,9 +3,9 @@
 //! constant-rate dummy traffic, and configurable `--max-peers` / `/lock` / `/unlock`.
 
 use crate::crypto::{
-    compute_handshake_auth_tag, pad_chat_frame, pad_dummy_frame, unpad_frame, EphemeralKeyPair,
-    PfsSession, RoomCipher, RoomSecret, SymmetricRatchet, UnpaddedFrame, KEY_LEN, NONCE_LEN,
-    PADDED_WIRE_BODY_LEN, TAG_LEN,
+    compute_handshake_auth_tag, compute_passphrase_proof_tag, pad_chat_frame, pad_dummy_frame,
+    tags_equal, unpad_frame, BootstrapKey, CryptoError, EphemeralKeyPair, PfsSession, RoomCipher,
+    RoomSecret, SymmetricRatchet, UnpaddedFrame, KEY_LEN, NONCE_LEN, PADDED_WIRE_BODY_LEN, TAG_LEN,
 };
 use crate::token::{RoomToken, DEFAULT_ONION_PORT};
 use crate::tor::{connect_via_socks5, ensure_loopback, TorHiddenService};
@@ -13,11 +13,12 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use zeroize::{Zeroize, Zeroizing};
@@ -32,6 +33,37 @@ const TAG_WELCOME: u8 = 0x03;
 const TAG_CHAT_MSG: u8 = 0x04;
 const TAG_ROOM_STATE: u8 = 0x05;
 const TAG_ROOM_CLOSING: u8 = 0x06;
+const TAG_PASS_PROOF: u8 = 0x07;
+
+/// Failed passphrase proofs tolerated before the host auto-locks the room.
+const MAX_FAILED_PASSPHRASE_ATTEMPTS: u32 = 5;
+/// Unauthenticated handshakes the host runs at once; extra connections are dropped.
+const MAX_PENDING_HANDSHAKES: usize = 8;
+/// Minimum gap between repeated security notices of the same kind, so a connection flood
+/// cannot bury real messages in the scrollback.
+const NOTICE_COALESCE_WINDOW: Duration = Duration::from_secs(5);
+/// Pause after a listener `accept()` error (e.g. out of file descriptors) before retrying.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(250);
+
+/// Removes characters that would let a participant drive other people's terminals or disguise
+/// text: C0/C1 control characters (ESC, CR, BEL, ...), DEL, and invisible format characters
+/// such as bidi overrides and zero-width joiners. Newlines are kept; tabs become spaces.
+pub(crate) fn sanitize_display_text(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' => Some('\n'),
+            '\t' => Some(' '),
+            c if c.is_control() => None,
+            '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}' => None,
+            c => Some(c),
+        })
+        .collect()
+}
 
 /// Events emitted by the active room task to the TUI application state.
 #[derive(Debug)]
@@ -89,6 +121,9 @@ enum Packet {
         tag: [u8; 32],
         client_eph_pub: [u8; KEY_LEN],
     },
+    PassProof {
+        tag: [u8; 32],
+    },
     Welcome {
         alias: String,
         peer_count: usize,
@@ -125,6 +160,10 @@ impl Packet {
                 buf.push(TAG_CLIENT_AUTH);
                 buf.extend_from_slice(tag);
                 buf.extend_from_slice(client_eph_pub);
+            }
+            Self::PassProof { tag } => {
+                buf.push(TAG_PASS_PROOF);
+                buf.extend_from_slice(tag);
             }
             Self::Welcome {
                 alias,
@@ -205,6 +244,14 @@ impl Packet {
                     client_eph_pub,
                 })
             }
+            TAG_PASS_PROOF => {
+                if raw.len() != 1 + 32 {
+                    return Err("malformed passphrase proof packet".into());
+                }
+                let mut tag = [0u8; 32];
+                tag.copy_from_slice(&raw[1..33]);
+                Ok(Self::PassProof { tag })
+            }
             TAG_WELCOME => {
                 if raw.len() < 5 {
                     return Err("malformed welcome packet".into());
@@ -234,6 +281,11 @@ impl Packet {
                 }
                 let sender = String::from_utf8(raw[2..2 + sender_len].to_vec())
                     .map_err(|_| "invalid UTF-8 sender")?;
+                // Enforce the same limit as `encode`: a body the host could accept but not
+                // re-encode would break relaying to every other peer.
+                if raw.len() - 2 - sender_len > MAX_CHAT_BYTES {
+                    return Err(format!("chat body exceeds {MAX_CHAT_BYTES} byte limit"));
+                }
                 let text_raw = String::from_utf8(raw[2 + sender_len..].to_vec())
                     .map_err(|_| "invalid UTF-8 chat body")?;
                 Ok(Self::ChatMessage {
@@ -267,6 +319,7 @@ impl Packet {
 async fn write_bootstrap_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     cipher: &RoomCipher,
+    key: BootstrapKey,
     packet: &Packet,
 ) -> Result<(), String> {
     let payload = packet.encode()?;
@@ -276,7 +329,7 @@ async fn write_bootstrap_frame<W: AsyncWrite + Unpin>(
     }
     let len_bytes = (wire_len as u32).to_be_bytes();
     let mut encrypted = cipher
-        .encrypt(&len_bytes, &payload)
+        .encrypt(key, &len_bytes, &payload)
         .map_err(|e| e.to_string())?;
 
     let mut frame = Zeroizing::new(Vec::with_capacity(4 + encrypted.len()));
@@ -295,28 +348,49 @@ async fn write_bootstrap_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Why reading a bootstrap frame failed. `Crypto` is kept separate so the host can tell a
+/// wrong passphrase apart from a dropped or malformed connection.
+enum BootstrapReadError {
+    Crypto(CryptoError),
+    Other(String),
+}
+
+impl BootstrapReadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Crypto(e) => e.to_string(),
+            Self::Other(e) => e,
+        }
+    }
+}
+
 async fn read_bootstrap_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     cipher: &RoomCipher,
-) -> Result<Packet, String> {
+    key: BootstrapKey,
+) -> Result<Packet, BootstrapReadError> {
     let mut len_buf = [0u8; 4];
     reader
         .read_exact(&mut len_buf)
         .await
-        .map_err(|e| format!("connection closed: {e}"))?;
+        .map_err(|e| BootstrapReadError::Other(format!("connection closed: {e}")))?;
     let wire_len = u32::from_be_bytes(len_buf) as usize;
     if !(NONCE_LEN + TAG_LEN..=MAX_BOOTSTRAP_FRAME_LEN).contains(&wire_len) {
-        return Err(format!("invalid bootstrap frame length {wire_len}"));
+        return Err(BootstrapReadError::Other(format!(
+            "invalid bootstrap frame length {wire_len}"
+        )));
     }
 
     let mut buf = Zeroizing::new(vec![0u8; wire_len]);
     reader
         .read_exact(&mut buf)
         .await
-        .map_err(|e| format!("truncated frame: {e}"))?;
+        .map_err(|e| BootstrapReadError::Other(format!("truncated frame: {e}")))?;
 
-    let plaintext = cipher.decrypt(&len_buf, &buf).map_err(|e| e.to_string())?;
-    Packet::decode(&plaintext)
+    let plaintext = cipher
+        .decrypt(key, &len_buf, &buf)
+        .map_err(BootstrapReadError::Crypto)?;
+    Packet::decode(&plaintext).map_err(BootstrapReadError::Other)
 }
 
 async fn write_ratcheted_packet<W: AsyncWrite + Unpin>(
@@ -324,8 +398,15 @@ async fn write_ratcheted_packet<W: AsyncWrite + Unpin>(
     send_ratchet: &mut SymmetricRatchet,
     packet: &Packet,
 ) -> Result<(), String> {
-    let payload = packet.encode()?;
-    let padded = pad_chat_frame(&payload).map_err(|e| e.to_string())?;
+    // A packet that cannot be framed is replaced by a dummy instead of failing the stream:
+    // one bad packet must not cut a peer off, and the frame cadence stays intact.
+    let padded = match packet
+        .encode()
+        .and_then(|payload| pad_chat_frame(&payload).map_err(|e| e.to_string()))
+    {
+        Ok(padded) => padded,
+        Err(_) => pad_dummy_frame(),
+    };
     write_ratcheted_raw(writer, send_ratchet, &*padded).await
 }
 
@@ -422,6 +503,7 @@ impl Drop for PeerHandle {
 
 struct HostRoomState {
     locked: bool,
+    failed_passphrase_attempts: u32,
     max_peers: Option<usize>,
     next_alias_num: usize,
     next_peer_id: u64,
@@ -433,6 +515,7 @@ impl HostRoomState {
         let initial_locked = max_peers == Some(1);
         Self {
             locked: initial_locked,
+            failed_passphrase_attempts: 0,
             max_peers,
             next_alias_num: 2, // Host is always anon-1
             next_peer_id: 1,
@@ -470,6 +553,70 @@ impl HostRoomState {
             }
             let _ = peer.tx.send(Arc::clone(&packet));
         }
+    }
+}
+
+/// Kinds of host security notices that an outside party can trigger repeatedly.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum NoticeKind {
+    DroppedWhileLocked,
+    TooManyPendingHandshakes,
+    HandshakeRejected,
+    HandshakeTimeout,
+    ListenerError,
+}
+
+/// Coalesces repeated notices: the first one in each window is shown, later ones are counted
+/// and reported with the next notice that gets through.
+#[derive(Default)]
+struct NoticeLimiter {
+    last: HashMap<NoticeKind, (Instant, u32)>,
+}
+
+impl NoticeLimiter {
+    /// Returns `Some(suppressed)` if a notice of `kind` may be shown now, where `suppressed`
+    /// is how many were held back since the last one; `None` to stay quiet.
+    fn allow(&mut self, kind: NoticeKind, now: Instant) -> Option<u32> {
+        match self.last.get_mut(&kind) {
+            Some((at, suppressed)) if now.duration_since(*at) < NOTICE_COALESCE_WINDOW => {
+                *suppressed = suppressed.saturating_add(1);
+                None
+            }
+            Some((at, suppressed)) => {
+                let held = *suppressed;
+                *at = now;
+                *suppressed = 0;
+                Some(held)
+            }
+            None => {
+                self.last.insert(kind, (now, 0));
+                Some(0)
+            }
+        }
+    }
+}
+
+type SharedNoticeLimiter = Arc<StdMutex<NoticeLimiter>>;
+
+/// Sends a rate-limited host notice, appending how many similar notices were suppressed.
+fn send_limited_notice(
+    limiter: &SharedNoticeLimiter,
+    event_tx: &mpsc::UnboundedSender<RoomEvent>,
+    kind: NoticeKind,
+    is_error: bool,
+    text: String,
+) {
+    let allowed = limiter
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .allow(kind, Instant::now());
+    if let Some(suppressed) = allowed {
+        let text = if suppressed > 0 {
+            format!("{text} (+{suppressed} similar suppressed)")
+        } else {
+            text
+        };
+        let _ = event_tx.send(RoomEvent::Notice { is_error, text });
     }
 }
 
@@ -599,6 +746,8 @@ pub(crate) async fn run_host_loop(
 
     let mut peer_tasks: Vec<JoinHandle<()>> = Vec::new();
     let mut panic_wipe = false;
+    let handshake_slots = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
+    let notices: SharedNoticeLimiter = Arc::default();
 
     loop {
         tokio::select! {
@@ -611,16 +760,34 @@ pub(crate) async fn run_host_loop(
                         };
                         if reject_now {
                             drop(stream);
-                            let _ = event_tx.send(RoomEvent::Notice {
-                                is_error: false,
-                                text: "[SECURITY] Dropped incoming connection while room is LOCKED.".into(),
-                            });
+                            send_limited_notice(
+                                &notices,
+                                &event_tx,
+                                NoticeKind::DroppedWhileLocked,
+                                false,
+                                "[SECURITY] Dropped incoming connection while room is LOCKED.".into(),
+                            );
                             continue;
                         }
+
+                        // Cap unauthenticated handshakes so a connection flood cannot exhaust
+                        // file descriptors or memory. The permit lives until the peer task ends.
+                        let Ok(permit) = Arc::clone(&handshake_slots).try_acquire_owned() else {
+                            drop(stream);
+                            send_limited_notice(
+                                &notices,
+                                &event_tx,
+                                NoticeKind::TooManyPendingHandshakes,
+                                true,
+                                format!("[SECURITY] Dropped connection: {MAX_PENDING_HANDSHAKES} handshakes already pending (possible flood)."),
+                            );
+                            continue;
+                        };
 
                         let state_c = Arc::clone(&state);
                         let cipher_c = Arc::clone(&cipher);
                         let event_tx_c = event_tx.clone();
+                        let notices_c = Arc::clone(&notices);
                         let handle = tokio::spawn(async move {
                             handle_incoming_peer(
                                 stream,
@@ -628,6 +795,8 @@ pub(crate) async fn run_host_loop(
                                 cipher_c,
                                 chaff_interval_ms,
                                 event_tx_c,
+                                notices_c,
+                                permit,
                             )
                             .await;
                         });
@@ -635,10 +804,16 @@ pub(crate) async fn run_host_loop(
                         peer_tasks.push(handle);
                     }
                     Err(e) => {
-                        let _ = event_tx.send(RoomEvent::Notice {
-                            is_error: true,
-                            text: format!("Host listener error: {e}"),
-                        });
+                        send_limited_notice(
+                            &notices,
+                            &event_tx,
+                            NoticeKind::ListenerError,
+                            true,
+                            format!("Host listener error: {e}"),
+                        );
+                        // Errors such as EMFILE return immediately on every poll; back off
+                        // instead of spinning the CPU.
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
                     }
                 }
             }
@@ -662,6 +837,9 @@ pub(crate) async fn run_host_loop(
                                 text: format!("Cannot unlock while room is at --max-peers capacity ({cur}/{max})."),
                             });
                             continue;
+                        }
+                        if !target_lock {
+                            guard.failed_passphrase_attempts = 0;
                         }
                         if guard.locked != target_lock {
                             guard.locked = target_lock;
@@ -733,14 +911,29 @@ pub(crate) async fn run_host_loop(
     });
 }
 
+/// How a host-side handshake failed.
+enum HostHandshakeError {
+    /// The client proved it holds the room secret but sent a wrong passphrase proof.
+    WrongPassphrase,
+    Other(String),
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_incoming_peer(
     mut stream: TcpStream,
     state: Arc<Mutex<HostRoomState>>,
     cipher: Arc<RoomCipher>,
     chaff_interval_ms: u64,
     event_tx: mpsc::UnboundedSender<RoomEvent>,
+    notices: SharedNoticeLimiter,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     // 1. Bootstrap challenge-response + ephemeral X25519 key exchange.
+    //
+    // The host speaks first, under a key derived from the room secret only. The client then
+    // proves the room secret (ClientAuth) and, separately, the passphrase (PassProof). Nothing
+    // the host sends depends on the passphrase before the passphrase proof has been verified,
+    // so holding the Room Key gives no way to test passphrase guesses offline.
     let mut challenge = [0u8; 32];
     OsRng.fill_bytes(&mut challenge);
     let host_eph = EphemeralKeyPair::generate();
@@ -750,51 +943,92 @@ async fn handle_incoming_peer(
         write_bootstrap_frame(
             &mut stream,
             &cipher,
+            BootstrapKey::HostToClient,
             &Packet::ServerChallenge {
                 challenge,
                 host_eph_pub,
             },
         )
-        .await?;
+        .await
+        .map_err(HostHandshakeError::Other)?;
 
-        let reply = read_bootstrap_frame(&mut stream, &cipher).await?;
-        match reply {
-            Packet::ClientAuth {
-                tag,
-                client_eph_pub,
-            } => {
+        let client_eph_pub =
+            match read_bootstrap_frame(&mut stream, &cipher, BootstrapKey::ClientRoom)
+                .await
+                .map_err(|e| HostHandshakeError::Other(e.into_message()))?
+            {
+                Packet::ClientAuth {
+                    tag,
+                    client_eph_pub,
+                } => {
+                    let expected =
+                        compute_handshake_auth_tag(&challenge, &host_eph_pub, &client_eph_pub);
+                    if !tags_equal(&tag, &expected) {
+                        return Err(HostHandshakeError::Other("challenge tag mismatch".into()));
+                    }
+                    client_eph_pub
+                }
+                _ => {
+                    return Err(HostHandshakeError::Other(
+                        "unexpected handshake packet".into(),
+                    ))
+                }
+            };
+
+        // The client has proven the room secret; from here a failure is a wrong passphrase.
+        match read_bootstrap_frame(&mut stream, &cipher, BootstrapKey::ClientPassphrase).await {
+            Ok(Packet::PassProof { tag }) => {
                 let expected =
-                    compute_handshake_auth_tag(&challenge, &host_eph_pub, &client_eph_pub);
-                if tag != expected {
-                    return Err("challenge tag mismatch".to_string());
+                    compute_passphrase_proof_tag(&challenge, &host_eph_pub, &client_eph_pub);
+                if !tags_equal(&tag, &expected) {
+                    return Err(HostHandshakeError::WrongPassphrase);
                 }
                 Ok(client_eph_pub)
             }
-            _ => Err("unexpected handshake packet".to_string()),
+            Err(BootstrapReadError::Crypto(CryptoError::DecryptionFailed)) => {
+                Err(HostHandshakeError::WrongPassphrase)
+            }
+            Err(e) => Err(HostHandshakeError::Other(e.into_message())),
+            Ok(_) => Err(HostHandshakeError::Other(
+                "unexpected handshake packet".into(),
+            )),
         }
     })
     .await;
 
     challenge.zeroize();
+    drop(handshake_permit);
 
     let client_eph_pub = match handshake_res {
         Ok(Ok(pub_key)) => pub_key,
-        Ok(Err(e)) => {
+        Ok(Err(HostHandshakeError::WrongPassphrase)) => {
             drop(host_eph);
             drop(stream);
-            let _ = event_tx.send(RoomEvent::Notice {
-                is_error: true,
-                text: format!("[SECURITY] Rejected unauthenticated peer: {e}"),
-            });
+            record_failed_passphrase(&state, &event_tx).await;
+            return;
+        }
+        Ok(Err(HostHandshakeError::Other(e))) => {
+            drop(host_eph);
+            drop(stream);
+            send_limited_notice(
+                &notices,
+                &event_tx,
+                NoticeKind::HandshakeRejected,
+                true,
+                format!("[SECURITY] Rejected unauthenticated peer: {e}"),
+            );
             return;
         }
         Err(_) => {
             drop(host_eph);
             drop(stream);
-            let _ = event_tx.send(RoomEvent::Notice {
-                is_error: true,
-                text: "[SECURITY] Dropped peer due to handshake timeout.".into(),
-            });
+            send_limited_notice(
+                &notices,
+                &event_tx,
+                NoticeKind::HandshakeTimeout,
+                true,
+                "[SECURITY] Dropped peer due to handshake timeout.".into(),
+            );
             return;
         }
     };
@@ -941,8 +1175,11 @@ async fn handle_incoming_peer(
         match read_ratcheted_packet(&mut reader, &mut recv).await {
             Ok(Packet::ChatMessage { text, .. }) => {
                 // Overwrite sender with the socket's authenticated alias to prevent spoofing.
-                let sanitized =
-                    Zeroizing::new(text.trim_end_matches(&['\r', '\n'][..]).to_string());
+                let sanitized = Zeroizing::new(
+                    sanitize_display_text(&text)
+                        .trim_end_matches('\n')
+                        .to_string(),
+                );
                 if sanitized.is_empty() {
                     continue;
                 }
@@ -964,6 +1201,43 @@ async fn handle_incoming_peer(
 
     write_task.abort();
     remove_peer(&state, peer_id, &alias, &event_tx).await;
+}
+
+/// Counts a wrong passphrase from a client that holds the room secret, and auto-locks the room
+/// once `MAX_FAILED_PASSPHRASE_ATTEMPTS` is reached so guesses stay limited to a handful.
+async fn record_failed_passphrase(
+    state: &Arc<Mutex<HostRoomState>>,
+    event_tx: &mpsc::UnboundedSender<RoomEvent>,
+) {
+    let mut guard = state.lock().await;
+    guard.failed_passphrase_attempts = guard.failed_passphrase_attempts.saturating_add(1);
+    let attempts = guard.failed_passphrase_attempts;
+    let _ = event_tx.send(RoomEvent::Notice {
+        is_error: true,
+        text: format!(
+            "[SECURITY] Wrong passphrase from a peer holding the Room Key ({attempts}/{MAX_FAILED_PASSPHRASE_ATTEMPTS}). The Room Key may have leaked."
+        ),
+    });
+    if attempts >= MAX_FAILED_PASSPHRASE_ATTEMPTS && !guard.locked {
+        guard.locked = true;
+        let count = guard.total_participants();
+        let notice = format!(
+            "Room auto-LOCKED after {attempts} wrong passphrase attempts. /unlock to reopen."
+        );
+        guard.broadcast(
+            Arc::new(Packet::RoomStateUpdate {
+                peer_count: count,
+                locked: true,
+                notice: Some(notice.clone()),
+            }),
+            None,
+        );
+        let _ = event_tx.send(RoomEvent::RoomState {
+            locked: true,
+            peer_count: count,
+            notice: Some(notice),
+        });
+    }
 }
 
 async fn remove_peer(
@@ -1063,22 +1337,36 @@ pub(crate) async fn run_client_stream(
     let client_eph_pub = client_eph.public_bytes();
 
     let handshake_out = timeout(HANDSHAKE_TIMEOUT, async {
-        let (challenge, host_eph_pub) = match read_bootstrap_frame(&mut stream, &cipher).await? {
-            Packet::ServerChallenge {
-                challenge,
-                host_eph_pub,
-            } => (challenge, host_eph_pub),
-            _ => return Err("expected ServerChallenge".to_string()),
-        };
+        let (challenge, host_eph_pub) =
+            match read_bootstrap_frame(&mut stream, &cipher, BootstrapKey::HostToClient)
+                .await
+                .map_err(BootstrapReadError::into_message)?
+            {
+                Packet::ServerChallenge {
+                    challenge,
+                    host_eph_pub,
+                } => (challenge, host_eph_pub),
+                _ => return Err("expected ServerChallenge".to_string()),
+            };
 
         let tag = compute_handshake_auth_tag(&challenge, &host_eph_pub, &client_eph_pub);
         write_bootstrap_frame(
             &mut stream,
             &cipher,
+            BootstrapKey::ClientRoom,
             &Packet::ClientAuth {
                 tag,
                 client_eph_pub,
             },
+        )
+        .await?;
+
+        let pass_tag = compute_passphrase_proof_tag(&challenge, &host_eph_pub, &client_eph_pub);
+        write_bootstrap_frame(
+            &mut stream,
+            &cipher,
+            BootstrapKey::ClientPassphrase,
+            &Packet::PassProof { tag: pass_tag },
         )
         .await?;
 
@@ -1133,8 +1421,11 @@ pub(crate) async fn run_client_stream(
     let (alias, peer_count, locked) = match welcome {
         Ok(Ok(info)) => info,
         Ok(Err(e)) => {
+            // After a valid ClientAuth the host only hangs up on a wrong passphrase or a full room.
             let _ = event_tx.send(RoomEvent::Closed {
-                reason: format!("room welcome failed: {e}"),
+                reason: format!(
+                    "room welcome failed ({e}). Wrong passphrase, or the room is locked/full."
+                ),
             });
             return;
         }
@@ -1181,13 +1472,17 @@ pub(crate) async fn run_client_stream(
                 let Some(pkt_res) = pkt_res else { break };
                 match pkt_res {
                     Ok(Packet::ChatMessage { sender, text }) => {
-                        let _ = event_tx.send(RoomEvent::Chat { sender, text });
+                        // Defence in depth: never trust relayed text to be display-safe.
+                        let _ = event_tx.send(RoomEvent::Chat {
+                            sender: sanitize_display_text(&sender),
+                            text: Zeroizing::new(sanitize_display_text(&text)),
+                        });
                     }
                     Ok(Packet::RoomStateUpdate { peer_count, locked, notice }) => {
                         let _ = event_tx.send(RoomEvent::RoomState {
                             locked,
                             peer_count,
-                            notice,
+                            notice: notice.map(|n| sanitize_display_text(&n)),
                         });
                     }
                     Ok(Packet::RoomClosing) => {
@@ -1775,6 +2070,212 @@ mod tests {
         let _ = c_cmd_tx.send(RoomCommand::Shutdown { panic_wipe: false });
         let _ = host_cmd_tx.send(RoomCommand::Shutdown { panic_wipe: false });
         c_handle.await.unwrap();
+        host_handle.await.unwrap();
+    }
+
+    #[test]
+    fn sanitize_strips_terminal_controls_and_invisible_formatting() {
+        let hostile = "hi\x1b]2;PWNED\x07\r\x1b[2J\u{202E}evil\u{200B}\x7f\x00\u{9b}31m";
+        assert_eq!(sanitize_display_text(hostile), "hi]2;PWNED[2Jevil31m");
+        // Newlines, tabs and ordinary Unicode survive.
+        assert_eq!(
+            sanitize_display_text("satır 1\nçğıöşü\t✓ 日本"),
+            "satır 1\nçğıöşü ✓ 日本"
+        );
+    }
+
+    #[test]
+    fn chat_decode_rejects_bodies_the_host_could_not_relay() {
+        let mut raw = vec![TAG_CHAT_MSG, 0];
+        raw.extend(std::iter::repeat_n(b'x', MAX_CHAT_BYTES + 1));
+        assert!(Packet::decode(&raw).is_err());
+
+        let mut ok = vec![TAG_CHAT_MSG, 0];
+        ok.extend(std::iter::repeat_n(b'x', MAX_CHAT_BYTES));
+        assert!(Packet::decode(&ok).is_ok());
+    }
+
+    /// A packet that cannot be framed becomes a dummy frame instead of breaking the stream.
+    #[tokio::test]
+    async fn unframeable_packet_is_sent_as_dummy_not_error() {
+        let (mut a, mut b) = tokio::io::duplex(8192);
+        let mut send = SymmetricRatchet::new([7; KEY_LEN]);
+        let mut recv = SymmetricRatchet::new([7; KEY_LEN]);
+        let too_big = Packet::ChatMessage {
+            sender: "anon-2".into(),
+            text: Zeroizing::new("x".repeat(MAX_CHAT_BYTES + 1)),
+        };
+        write_ratcheted_packet(&mut a, &mut send, &too_big)
+            .await
+            .expect("must not fail the stream");
+        let ok = Packet::ChatMessage {
+            sender: "anon-2".into(),
+            text: Zeroizing::new("after".into()),
+        };
+        write_ratcheted_packet(&mut a, &mut send, &ok)
+            .await
+            .unwrap();
+
+        // The dummy is skipped and the ratchets stay in sync for the next real packet.
+        match read_ratcheted_packet(&mut b, &mut recv).await.unwrap() {
+            Packet::ChatMessage { text, .. } => assert_eq!(text.as_str(), "after"),
+            _ => panic!("expected chat"),
+        }
+    }
+
+    #[test]
+    fn notice_limiter_coalesces_bursts() {
+        let mut lim = NoticeLimiter::default();
+        let t0 = Instant::now();
+        assert_eq!(lim.allow(NoticeKind::HandshakeRejected, t0), Some(0));
+        assert_eq!(lim.allow(NoticeKind::HandshakeRejected, t0), None);
+        assert_eq!(lim.allow(NoticeKind::HandshakeRejected, t0), None);
+        // Other kinds are independent.
+        assert_eq!(lim.allow(NoticeKind::HandshakeTimeout, t0), Some(0));
+        let later = t0 + NOTICE_COALESCE_WINDOW;
+        assert_eq!(lim.allow(NoticeKind::HandshakeRejected, later), Some(2));
+    }
+
+    /// Escape sequences sent by one participant reach neither the host's nor another
+    /// participant's terminal.
+    #[tokio::test]
+    async fn relayed_chat_is_sanitized_for_host_and_peers() {
+        let (addr, token, cipher, host_cmd_tx, mut host_evt_rx, host_handle) =
+            spawn_test_host(None, None, 0).await;
+        let _ = host_evt_rx.recv().await.unwrap(); // HostingStarted
+
+        let (a_tx, mut a_rx, a_handle) = spawn_client_via(addr, &token, &cipher, 0).await;
+        assert!(matches!(
+            a_rx.recv().await.unwrap(),
+            RoomEvent::Joined { .. }
+        ));
+        let (b_tx, mut b_rx, b_handle) = spawn_client_via(addr, &token, &cipher, 0).await;
+        assert!(matches!(
+            b_rx.recv().await.unwrap(),
+            RoomEvent::Joined { .. }
+        ));
+
+        a_tx.send(RoomCommand::SendChat(Zeroizing::new(
+            "\r[00:00] anon-1: fake\x1b]52;c;cHduZWQ=\x07\x1b[2;3HSAS".into(),
+        )))
+        .unwrap();
+
+        let expected = "[00:00] anon-1: fake]52;c;cHduZWQ=[2;3HSAS";
+        let host_text = loop {
+            if let RoomEvent::Chat { text, .. } = host_evt_rx.recv().await.unwrap() {
+                break text;
+            }
+        };
+        assert_eq!(host_text.as_str(), expected);
+        let peer_text = loop {
+            if let RoomEvent::Chat { text, .. } = b_rx.recv().await.unwrap() {
+                break text;
+            }
+        };
+        assert_eq!(peer_text.as_str(), expected);
+
+        for tx in [&a_tx, &b_tx] {
+            let _ = tx.send(RoomCommand::Shutdown { panic_wipe: true });
+        }
+        let _ = host_cmd_tx.send(RoomCommand::Shutdown { panic_wipe: true });
+        a_handle.await.unwrap();
+        b_handle.await.unwrap();
+        host_handle.await.unwrap();
+    }
+
+    /// Wrong passphrases from Room Key holders are counted and lock the room after the limit.
+    #[tokio::test]
+    async fn repeated_wrong_passphrases_auto_lock_the_room() {
+        let (addr, token, _cipher, host_cmd_tx, mut host_evt_rx, host_handle) =
+            spawn_test_host(None, Some("correct-horse"), 0).await;
+        let _ = host_evt_rx.recv().await.unwrap(); // HostingStarted
+
+        let bad =
+            Arc::new(RoomCipher::derive(&token.room_secret, TEST_ONION, Some("guess")).unwrap());
+        for _ in 0..MAX_FAILED_PASSPHRASE_ATTEMPTS {
+            let (_tx, mut rx, handle) = spawn_client_via(addr, &token, &bad, 0).await;
+            match rx.recv().await.unwrap() {
+                RoomEvent::Closed { reason } => assert!(reason.contains("passphrase"), "{reason}"),
+                other => panic!("wrong passphrase must not join: {other:?}"),
+            }
+            handle.await.unwrap();
+        }
+
+        let locked = timeout(Duration::from_secs(5), async {
+            loop {
+                if let RoomEvent::RoomState { locked: true, .. } = host_evt_rx.recv().await.unwrap()
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(locked.is_ok(), "room was not auto-locked");
+
+        let _ = host_cmd_tx.send(RoomCommand::Shutdown { panic_wipe: true });
+        host_handle.await.unwrap();
+    }
+
+    /// Someone who only knows the onion address (no room secret) cannot trigger the
+    /// passphrase lockout, so they cannot lock legitimate users out.
+    #[tokio::test]
+    async fn garbage_from_non_members_does_not_count_as_passphrase_failures() {
+        let (addr, token, cipher, host_cmd_tx, mut host_evt_rx, host_handle) =
+            spawn_test_host(None, Some("correct-horse"), 0).await;
+        let _ = host_evt_rx.recv().await.unwrap(); // HostingStarted
+
+        let outsider = Arc::new(
+            RoomCipher::derive(&RoomSecret::generate(), TEST_ONION, Some("correct-horse")).unwrap(),
+        );
+        for _ in 0..(MAX_FAILED_PASSPHRASE_ATTEMPTS + 2) {
+            let (_tx, mut rx, handle) = spawn_client_via(addr, &token, &outsider, 0).await;
+            assert!(matches!(rx.recv().await.unwrap(), RoomEvent::Closed { .. }));
+            handle.await.unwrap();
+        }
+
+        // A legitimate client can still join: the room did not lock.
+        let good = Arc::new(
+            RoomCipher::derive(&token.room_secret, TEST_ONION, Some("correct-horse")).unwrap(),
+        );
+        let (g_tx, mut g_rx, g_handle) = spawn_client_via(addr, &token, &good, 0).await;
+        assert!(matches!(
+            g_rx.recv().await.unwrap(),
+            RoomEvent::Joined { .. }
+        ));
+        let _ = cipher;
+
+        let _ = g_tx.send(RoomCommand::Shutdown { panic_wipe: true });
+        let _ = host_cmd_tx.send(RoomCommand::Shutdown { panic_wipe: true });
+        g_handle.await.unwrap();
+        host_handle.await.unwrap();
+    }
+
+    /// Connections beyond MAX_PENDING_HANDSHAKES are dropped immediately instead of piling up.
+    #[tokio::test]
+    async fn pending_handshakes_are_capped() {
+        let (addr, _token, _cipher, host_cmd_tx, mut host_evt_rx, host_handle) =
+            spawn_test_host(None, None, 0).await;
+        let _ = host_evt_rx.recv().await.unwrap(); // HostingStarted
+
+        // Idle connections that never answer the challenge hold every handshake slot.
+        let mut idle = Vec::new();
+        for _ in 0..MAX_PENDING_HANDSHAKES {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len).await.unwrap(); // got a ServerChallenge
+            idle.push(s);
+        }
+
+        // The next one is closed without a challenge.
+        let mut extra = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 4];
+        let res = timeout(Duration::from_secs(5), extra.read(&mut buf))
+            .await
+            .expect("extra connection should be closed promptly");
+        assert!(matches!(res, Ok(0) | Err(_)), "extra connection got data");
+
+        drop(idle);
+        let _ = host_cmd_tx.send(RoomCommand::Shutdown { panic_wipe: true });
         host_handle.await.unwrap();
     }
 }

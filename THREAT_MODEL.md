@@ -27,13 +27,15 @@ One participant (the **host**) starts a room. dead-drop asks the local Tor daemo
 
 ### 2. Someone who obtains the onion address but not the room secret
 
-**In scope.** The handshake is encrypted and authenticated with a key derived from the room secret, the onion address, and the optional passphrase. Without the secret, a connection fails the handshake and is dropped. Replayed handshake frames are rejected.
+**In scope.** The handshake is encrypted and authenticated with keys derived from the room secret and the onion address. Without the secret, a connection fails the handshake and is dropped. Replayed handshake frames are rejected, and each direction uses its own key, so frames cannot be reflected.
+
+Such an attacker can still open connections. The host runs at most 8 unauthenticated handshakes at once and drops the rest, Tor closes any circuit that opens more than 8 streams to the room, and repeated security notices are coalesced so a flood cannot bury real messages. Failed handshakes from outsiders do **not** count towards the passphrase lockout below, so they cannot lock legitimate users out.
 
 ### 3. Someone who obtains the Room Key (screenshot, shoulder-surfing, leaked `.key` file, clipboard history)
 
 **Partly in scope.** The Room Key is enough to join. Defences:
 
-- **Passphrase** (`--ask-passphrase`): an extra secret, agreed verbally, mixed into key derivation. A stolen Room Key alone then fails the handshake.
+- **Passphrase** (`--ask-passphrase`): an extra secret, agreed verbally. A stolen Room Key alone then fails the handshake. The client proves the passphrase only after proving the room secret, and the host sends nothing that depends on the passphrase before checking that proof, so the Room Key gives no way to test guesses offline: every guess costs a fresh connection. After **5 wrong passphrases** from Room Key holders the room locks itself and the host is warned that the Room Key may have leaked. A short phrase is still guessable within those 5 tries if it is predictable, so use one that is not.
 - **Room locking**: `--max-peers` locks the room automatically once full; `/lock` does it manually. A locked room refuses new connections.
 - **SAS check**: every client–host link has a 3-word Short Authentication String. Compare it out-of-band (in person or by voice). A mismatch means someone is in the middle.
 - **Join notices**: every join is announced to everyone in the room.
@@ -42,7 +44,9 @@ Someone who holds both the Room Key and the passphrase, and joins before the roo
 
 ### 4. Man-in-the-middle on a client–host link
 
-**In scope, if users compare SAS words.** The SAS covers the onion address, both ephemeral public keys, and the shared secret, so an active attacker who substitutes keys produces different words on each side. Without the room secret an attacker cannot complete the handshake at all; the SAS mainly protects against an attacker who has the Room Key.
+**Mostly handled by Tor; the SAS is a backstop.** Tor authenticates the onion service, so getting between a client and the host requires the onion's private key or control of the host's Tor daemon. Holding only the Room Key does not let anyone sit in the middle; the realistic Room Key threat is joining as an extra participant (see 3), which the SAS does not detect but join notices and locking do.
+
+If the onion or the host's Tor *is* compromised, the SAS helps: it covers the onion address, both ephemeral public keys and the shared secret, so substituted keys normally produce different words on each side. It is weak, though: 3 words are 24 bits and neither side commits to its key first, so an attacker with enough computing power can search for keys that make both sides show the same words within the 15-second handshake window.
 
 ### 5. A malicious or compromised host
 
@@ -57,36 +61,44 @@ Someone who holds both the Room Key and the passphrase, and joins before the roo
 
 ### 7. Forensic examination of the device afterwards
 
-**Partly in scope.** dead-drop writes nothing to disk except an explicit `/export`. Keys, chain keys, the Room Key, scrollback and input buffers are zeroized on `/clear`, TTL expiry, idle timeout, `Ctrl+B` (decoy) and `Ctrl+Q` (panic wipe).
+**Partly in scope.** dead-drop writes nothing to disk except an explicit `/export`. Keys, chain keys, the Room Key, scrollback and input buffers are zeroized on `/clear`, TTL expiry, idle timeout, `Ctrl+B` (decoy) and `Ctrl+Q` (panic wipe). The UI draws message bodies, the Room Key and the input box from the app's own buffers instead of copying them every frame, and a Room Key passed with `--join` is wiped right after it is decoded.
+
+The idle timeout (Dead Man's Switch) counts only **local** key presses: other people chatting does not keep an unattended session open.
 
 Not covered:
 
 - **Swap and hibernation files.** Memory is not locked (`mlock`), so the OS may page secrets to disk before they are zeroized.
 - **Crash dumps.** Core dumps or Windows error reports may capture process memory.
 - **Copies outside the process.** Zeroization cannot reach the terminal emulator's own scrollback, `tmux`/`screen` history, clipboard managers or OS clipboard history, screen recorders, or a `.key` file once written.
-- **Rust and library internals.** Some intermediate copies made by the standard library, the async runtime or the TUI library may not be zeroized.
+- **Rust and library internals.** Some intermediate copies made by the standard library, the async runtime or the TUI library may not be zeroized. Growing the input buffer can also leave old copies behind.
+- **Command-line arguments.** `--join`, `--passphrase` and `--tor-password` are visible to other local users (`ps`, `/proc`) and may land in shell history. Use `--join-file`, `--ask-passphrase` and Tor cookie authentication instead.
+- **Suspend.** The TTL and idle timers use a monotonic clock that does not advance while the machine is suspended.
 
-### 8. Compromised endpoint (malware, keylogger, someone with your unlocked machine)
+### 8. A malicious participant
+
+**In scope.** A participant controls only the text of their own messages: the host stamps every relayed message with the sender's real alias and ignores control packets from clients. All message text is stripped of terminal control characters (ESC, CR, BEL and the rest) and invisible formatting characters (bidi overrides, zero-width characters) on the host before relaying, on each client on receipt, and again before display, so a participant cannot move the cursor, forge lines or notices, change window titles or write to the clipboard through escape sequences. Oversized messages are rejected instead of breaking relays for everyone else.
+
+### 9. Compromised endpoint (malware, keylogger, someone with your unlocked machine)
 
 **Out of scope.** No chat application can protect messages on a device the attacker controls.
 
-### 9. Denial of service
+### 10. Denial of service
 
-**Mostly out of scope.** Anyone who knows the onion address can open connections that fail the handshake (each is dropped after a timeout). A participant can flood the room; per-peer send queues are capped (oldest messages are dropped past 256) but there is no rate limiting. Tor itself can be blocked or degraded.
+**Partly in scope.** Connection floods from outsiders are limited as described in 2. A participant can still flood the room with messages: with chaff enabled per-peer send queues are capped (oldest messages are dropped past 256), but there is no per-participant rate limit, and with `--chaff-interval 0` the queues are not capped. Tor itself can be blocked or degraded.
 
 ## Assumptions
 
-- The local Tor daemon is genuine and listening on loopback (dead-drop refuses non-loopback ControlPort and SOCKS addresses).
+- The local Tor daemon is genuine and listening on loopback (dead-drop refuses non-loopback ControlPort and SOCKS addresses). On a shared machine another local user could impersonate the ControlPort if Tor is not running; dead-drop does not yet use SAFECOOKIE authentication.
 - The OS random number generator is sound.
 - The Room Key travels to participants over a channel the adversary does not control (in person, QR code, USB stick).
-- Participants actually compare SAS words when it matters.
 - The host is trusted (see 5).
 
 ## Cryptographic summary
 
 | Purpose | Construction |
 |---|---|
-| Handshake encryption | ChaCha20-Poly1305, key = HKDF-SHA256(room secret ‖ passphrase, salt = SHA-256(onion)) |
+| Handshake encryption | ChaCha20-Poly1305 with random 96-bit nonces; three keys from HKDF-SHA256 salted with SHA-256(onion): host→client and client room proof (room secret only), client passphrase proof (room secret ‖ passphrase) |
+| Passphrase check | Client sends a proof under the passphrase key after proving the room secret; host closes on failure and auto-locks after 5 failures |
 | Key agreement | X25519 ephemeral–ephemeral, non-contributory results rejected |
 | Session keys | HKDF-SHA256 over room secret, shared secret and passphrase, salted with the onion and both public keys; separate host→client and client→host chains |
 | Per-message keys | HKDF-SHA256 symmetric chain ratchet; chain key replaced after every frame |

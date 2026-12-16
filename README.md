@@ -3,7 +3,7 @@
 Privacy-focused, identity-less, RAM-only terminal (TUI) dead-drop chat routed strictly over Tor with forward-secure X25519 key exchange, symmetric key ratcheting, fixed-size padded traffic analysis resistance, and configurable room locking.
 
 > [!CAUTION]
-> **Experimental (0.1.0). Not independently audited. Do not rely on it where your safety or freedom is at stake.**
+> **Experimental (0.2.0). Not independently audited. Do not rely on it where your safety or freedom is at stake.**
 > The cryptographic protocol is custom-built on standard primitives and has not been reviewed by a third party. The test suite runs over loopback TCP; the Tor path has had limited real-world testing. If you need a vetted secure messenger, use one that has been audited.
 >
 > Read [THREAT_MODEL.md](THREAT_MODEL.md) for what dead-drop does and does not protect against. Report vulnerabilities privately through GitHub's "Report a vulnerability" button, not in public issues.
@@ -13,9 +13,10 @@ Privacy-focused, identity-less, RAM-only terminal (TUI) dead-drop chat routed st
 - **Zero IP Leakage:** Loopback addresses (`127.0.0.1` / `::1`) are enforced for Tor ControlPort (`9051`) and Tor SOCKS5 (`9050`). Client connections refuse any non-v3-`.onion` destination and resolve `.onion` names strictly inside Tor SOCKS5.
 - **Double-Layer Encryption + Ephemeral X25519 PFS + Ratcheting:**
   1. Tor ephemeral ED25519-V3 onion service (`ADD_ONION NEW:ED25519-V3 Flags=DiscardPK`).
-  2. Bootstrap room authentication (`RoomSecret` + optional passphrase + canonical `.onion` host via `HKDF-SHA256`), followed by a fresh per-connection `X25519` ECDH exchange (`ZeroizeOnDrop`) that derives directional `HKDF-SHA256` symmetric KDF chain ratchets (`ChaCha20-Poly1305`) and a deterministic 3-word Short Authentication String (`SAS`).
+  2. Bootstrap room authentication (`RoomSecret` + canonical `.onion` host via `HKDF-SHA256`, with directional keys), then a separate proof of the optional passphrase that cannot be tested offline (the room auto-locks after 5 wrong passphrases), followed by a fresh per-connection `X25519` ECDH exchange (`ZeroizeOnDrop`) that derives directional `HKDF-SHA256` symmetric KDF chain ratchets (`ChaCha20-Poly1305`) and a deterministic 3-word Short Authentication String (`SAS`).
 - **Traffic-Analysis Resistance:** Every post-handshake frame (real chat or dummy chaff) is padded with random bytes to a uniform `1024`-byte plaintext (`1040` bytes ciphertext+tag). With chaff enabled (`--chaff-interval`, default `3000` ms) each connection emits exactly one frame per tick in each direction: a queued message if there is one, otherwise a dummy. Real messages therefore wait up to one interval (and queue behind each other in busy rooms) but never change the frame rate on the wire. `--chaff-interval 0` disables chaff and sends messages immediately.
 - **Trust Model (Hub):** The host relays all traffic. Encryption is end-to-end between each client and the host, not between clients: the host sees every message in plaintext, and each SAS verifies only that client's link to the host. Only join rooms whose host you trust.
+- **Hostile-Participant Safety:** Message text is stripped of terminal control and invisible formatting characters on the host, on every client and before display, so no participant can inject escape sequences into another's terminal. Unauthenticated handshakes are capped and floods are coalesced.
 - **OpSec & Memory Hygiene:** Sensitive keys, chain keys, tokens, chat scrollback entries, and input buffers are zeroized (`zeroize`) on `/clear`, TTL expiration (`--ttl`), idle Dead Man's Switch (`--idle-timeout`), `Ctrl+B` Decoy Mode, and `Ctrl+Q` Panic Wipe.
 
 ---
