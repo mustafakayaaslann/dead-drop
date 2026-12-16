@@ -1,0 +1,28 @@
+[package]
+name = "dead-drop"
+version = "0.1.0"
+edition = "2021"
+description = "Privacy-focused, identity-less, RAM-only E2EE dead-drop TUI chat routed strictly over Tor"
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
+ratatui = "0.29"
+crossterm = "0.28"
+tokio-socks = "0.5"
+chacha20poly1305 = "0.10.1"
+x25519-dalek = { version = "2.0.1", features = ["zeroize"] }
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+bs58 = "0.5"
+qrcode = { version = "0.14", default-features = false }
+clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+# Keep unwind so ZeroizeOnDrop destructors always execute during stack unwinding.
+panic = "unwind"
