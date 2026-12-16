@@ -582,7 +582,8 @@ pub struct PfsSession {
 impl EphemeralKeyPair {
     /// Generates a fresh ephemeral X25519 keypair using the OS CSPRNG.
     pub fn generate() -> Self {
-        let secret = EphemeralSecret::random_from_rng(OsRng);
+        // x25519-dalek 3 draws from the OS CSPRNG via `getrandom` directly.
+        let secret = EphemeralSecret::random();
         let public = PublicKey::from(&secret);
         Self { secret, public }
     }
